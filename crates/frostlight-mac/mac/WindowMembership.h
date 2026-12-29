@@ -34,6 +34,41 @@ static inline bool dialogSized(double width, double height) {
     return width >= 160 && height >= 80;
 }
 
+typedef struct {
+    double x, y, width, height;
+} SurfaceBounds;
+
+// Allow a shadow and one wider edge for a popover arrow.
+static inline double surfaceMatchScore(SurfaceBounds host, SurfaceBounds remote) {
+    if (!isfinite(host.x) || !isfinite(host.y) || !isfinite(host.width) ||
+        !isfinite(host.height) || !isfinite(remote.x) || !isfinite(remote.y) ||
+        !isfinite(remote.width) || !isfinite(remote.height) || host.width <= 0 ||
+        host.height <= 0 || remote.width <= 0 || remote.height <= 0)
+        return -1;
+    if (host.x == remote.x && host.y == remote.y && host.width == remote.width &&
+        host.height == remote.height)
+        return 0;
+    if (!dialogSized(host.width, host.height) || remote.width < host.width * .75 ||
+        remote.height < host.height * .75)
+        return -1;
+    double left = remote.x - host.x, top = remote.y - host.y;
+    double right = host.width - remote.width - left, bottom = host.height - remote.height - top;
+    if (left < 0 || top < 0 || right < 0 || bottom < 0 || left > 36 || top > 36 ||
+        right > 36 || bottom > 36 || (left > 20) + (top > 20) + (right > 20) + (bottom > 20) > 1)
+        return -1;
+    return left * left + top * top + right * right + bottom * bottom;
+}
+
+// An inset match must leave the surface available to its exact host.
+static inline bool reservedSurface(double score, bool exactCompanion, double rootScore,
+                                   bool eligibleRoot) {
+    return score > 0 && (exactCompanion || (rootScore == 0 && eligibleRoot));
+}
+
+static inline bool betterSurfaceMatch(double score, uint32_t wid, double best, uint32_t bestID) {
+    return score >= 0 && (best < 0 || score < best || (score == best && wid < bestID));
+}
+
 // Whether an admitted window is shown and raised as this mirror's dialog.
 static inline bool shownDialog(bool admitted, bool hosted, bool focusedDialog, bool wasShown,
                                bool sized) {

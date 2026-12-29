@@ -369,8 +369,11 @@ static bool helperOf(pid_t pid) {
                                app.activationPolicy != NSApplicationActivationPolicyRegular, true);
 }
 
-// The service's own surface can be off-screen. Bind PID and both window
-// identities to the same bounds, then recheck them at delivery.
+static SurfaceBounds surfaceBounds(CGRect r) {
+    return (SurfaceBounds){r.origin.x, r.origin.y, r.size.width, r.size.height};
+}
+
+// The service can be off-screen. Recheck both identities and bounds at delivery.
 static bool liveAlias(NSDictionary *alias) {
     if (!alias)
         return false;
@@ -379,7 +382,8 @@ static bool liveAlias(NSDictionary *alias) {
     NSDictionary *row = anyWindowRow([alias[@"id"] unsignedIntValue]);
     return row && [row[(__bridge id)kCGWindowOwnerPID] intValue] == pid &&
            windowInfo([alias[@"host"] unsignedIntValue], true, true, &host, NULL, NULL) &&
-           rowBounds(row, &remote) && CGRectEqualToRect(host, remote) && helperOf(pid);
+           rowBounds(row, &remote) &&
+           surfaceMatchScore(surfaceBounds(host), surfaceBounds(remote)) >= 0 && helperOf(pid);
 }
 
 static NSDictionary *aliasFor(CGWindowID wid) {
@@ -1139,7 +1143,8 @@ static CGSize pixels(CGSize points) {
 // One snapshot per tracking pass, so validation and scanning agree.
 static NSArray *passRows;
 
-static NSArray<NSDictionary *> *scanOwnerWindowsAbove(BOOL recordAppeared, double now) {
+static NSArray<NSDictionary *> *scanOwnerWindowsAbove(BOOL recordAppeared, double now,
+                                                      NSMutableSet *hostRects) {
     NSArray *allRows = passRows ?: onScreenRows();
     NSMutableSet *agents = [NSMutableSet set];
     double last = MAX(atomic_load(&lastPressNs), atomic_load(&lastReleaseNs)) * 1e-9;
@@ -1175,8 +1180,11 @@ static NSArray<NSDictionary *> *scanOwnerWindowsAbove(BOOL recordAppeared, doubl
             if (recordAppeared)
                 appearedAt[number] = @(now);
         }
-        if (!seenSelected)
+        if (!seenSelected) {
             [above addObject:row];
+            if (hostRects)
+                [hostRects addObject:[NSValue valueWithRect:rect]];
+        }
     }
     NSMutableSet<NSNumber *> *gone = [seenOnScreen mutableCopy];
     [gone minusSet:current];
@@ -1193,6 +1201,8 @@ static NSArray<NSDictionary *> *scanOwnerWindowsAbove(BOOL recordAppeared, doubl
             [eligibleAgents removeObjectForKey:old];
     if (CGRectIsEmpty(desiredBounds))
         promptID = 0;
+    if (!seenSelected)
+        [hostRects removeAllObjects];
     return seenSelected ? above : @[];
 }
 
@@ -1223,16 +1233,59 @@ static NSMutableSet *nextMembers;
 static NSMutableDictionary *nextLinks;
 static NSMutableArray *nextHosted;
 
+static bool helperContent(pid_t helper);
+
+static bool eligibleRootHelper(NSDictionary *helper, pid_t proven) {
+    pid_t pid = [helper[(__bridge id)kCGWindowOwnerPID] intValue];
+    return pid == proven || rootHosted(true, isDialog(mirror.window), false) ||
+           rootHosted(true, false, helperContent(pid));
+}
+
+static NSDictionary *bestHelperForHost(CGRect rect, NSArray *helpers, bool root, pid_t proven,
+                                       CGRect parent, NSSet *hostRects) {
+    SurfaceBounds host = surfaceBounds(rect);
+    NSDictionary *winner = nil;
+    double best = -1;
+    CGWindowID bestID = 0;
+    for (NSDictionary *helper in helpers) {
+        NSNumber *number = helper[(__bridge id)kCGWindowNumber];
+        CGRect r;
+        if (!number.unsignedIntValue || nextLinks[number] || !rowBounds(helper, &r))
+            continue;
+        double score = surfaceMatchScore(host, surfaceBounds(r));
+        if (!betterSurfaceMatch(score, number.unsignedIntValue, best, bestID))
+            continue;
+        if (root && !eligibleRootHelper(helper, proven))
+            continue;
+        if (score > 0) {
+            bool exact = [hostRects containsObject:[NSValue valueWithRect:r]];
+            double rootScore = surfaceMatchScore(surfaceBounds(parent), surfaceBounds(r));
+            if (reservedSurface(score, exact, rootScore,
+                                !exact && rootScore == 0 && eligibleRootHelper(helper, proven)))
+                continue;
+        }
+        winner = helper;
+        best = score;
+        bestID = number.unsignedIntValue;
+    }
+    return winner;
+}
+
 static void bindAlias(NSDictionary *remote, NSNumber *host) {
+    NSNumber *number = remote[(__bridge id)kCGWindowNumber];
+    if (nextLinks[number] || nextLinks[host])
+        return;
     NSDictionary *link = @{
-        @"id" : remote[(__bridge id)kCGWindowNumber],
+        @"id" : number,
         @"host" : host,
         @"pid" : remote[(__bridge id)kCGWindowOwnerPID],
     };
     nextLinks[link[@"id"]] = nextLinks[host] = link;
 }
 
-static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent, NSArray *before) {
+static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent, NSArray *before,
+                                                             NSArray *helpers, NSMutableSet *hostRects,
+                                                             pid_t proven) {
     if (!mirror.window || owner.terminated) {
         mirror.wasFocused = false;
         mirror.modal = 0;
@@ -1240,7 +1293,7 @@ static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent, NSArr
     }
     double now = monotonicSeconds();
     bool active = owner.active;
-    NSArray<NSDictionary *> *above = scanOwnerWindowsAbove(active, now);
+    NSArray<NSDictionary *> *above = scanOwnerWindowsAbove(active, now, hostRects);
     wanted = promptID;
     if (!above.count) {
         mirror.modal = 0;
@@ -1254,7 +1307,6 @@ static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent, NSArr
     CGWindowID focusedWid = identifier(key);
     bool dialog = focusedWid && focusedWid != mirror.selected && isDialog(key);
     NSDictionary *parents = windowParents([above valueForKey:(__bridge NSString *)kCGWindowNumber]);
-    NSArray *helpers = helperRows();
     NSMutableSet *children = nextMembers;
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     CGWindowID modal = 0;
@@ -1267,14 +1319,7 @@ static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent, NSArr
         if (!rowBounds(row, &rect))
             continue;
         int layer = [row[(__bridge id)kCGWindowLayer] intValue];
-        NSDictionary *remote = nil;
-        for (NSDictionary *helper in helpers) {
-            CGRect r;
-            if (rowBounds(helper, &r) && CGRectEqualToRect(r, rect)) {
-                remote = helper;
-                break;
-            }
-        }
+        NSDictionary *remote = bestHelperForHost(rect, helpers, false, proven, parent, hostRects);
         NSNumber *other = remote[(__bridge id)kCGWindowNumber];
         bool hasFocus = wid == focusedWid || (other && other.unsignedIntValue == focusedWid);
         bool wasShown = [shownDialogs containsObject:number];
@@ -1380,10 +1425,15 @@ static NSDictionary<NSNumber *, NSValue *> *companions(CGRect parent) {
     nextMembers = [NSMutableSet set];
     nextLinks = [NSMutableDictionary dictionary];
     nextHosted = [NSMutableArray array];
-    NSDictionary *result = companionsAbove(parent, before);
+    NSArray *helpers = mirror.window && !owner.terminated ? helperRows() : nil;
+    static pid_t rootHelper;
+    NSNumber *root = @(mirror.selected);
+    bool was = [before containsObject:root];
+    pid_t proven = was ? rootHelper : 0;
+    NSMutableSet *hostRects = helpers.count ? [NSMutableSet set] : nil;
+    NSDictionary *result = companionsAbove(parent, before, helpers, hostRects, proven);
     passRows = nil;
     if (mirror.window && !owner.terminated) {
-        NSNumber *root = @(mirror.selected);
         // A hosted dialog that fell behind the root is still hosted.
         for (NSNumber *old in before) {
             if ([old isEqual:root] || [nextHosted containsObject:old] ||
@@ -1393,22 +1443,12 @@ static NSDictionary<NSNumber *, NSValue *> *companions(CGRect parent) {
             [nextHosted addObject:old];
         }
         // The helper proven to draw this root. Only it may be rebound without new proof.
-        static pid_t rootHelper;
-        bool was = [before containsObject:root], bound = false;
-        for (NSDictionary *helper in helperRows()) {
-            CGRect r;
-            if (!rowBounds(helper, &r) || !CGRectEqualToRect(r, parent))
-                continue;
-            pid_t pid = [helper[(__bridge id)kCGWindowOwnerPID] intValue];
-            if ((was && pid == rootHelper) || rootHosted(true, isDialog(mirror.window), false) ||
-                rootHosted(true, false, helperContent(pid))) {
-                rootHelper = pid;
-                bindAlias(helper, root);
-                bound = true;
-                break;
-            }
+        NSDictionary *helper = bestHelperForHost(parent, helpers, true, proven, parent, hostRects);
+        if (helper) {
+            rootHelper = [helper[(__bridge id)kCGWindowOwnerPID] intValue];
+            bindAlias(helper, root);
         }
-        if (staysHosted(was, bound, true))
+        if (staysHosted(was, helper != nil, true))
             [nextHosted addObject:root];
     }
     @synchronized(owner) {
@@ -1689,7 +1729,7 @@ void startWindow(SCWindow *target, int rate, bool allowed) {
     unshareable = [NSMutableSet set];
     eligibleAgents = [NSMutableDictionary dictionary];
     shownDialogs = [NSMutableSet set];
-    scanOwnerWindowsAbove(NO, monotonicSeconds());
+    scanOwnerWindowsAbove(NO, monotonicSeconds(), nil);
     if (allowed) {
         attachInput();
         stageWindowIfEligible();

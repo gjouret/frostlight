@@ -5,7 +5,109 @@
 
 static uint32_t lookup(void *p, uint32_t w) { return ((uint32_t *)p)[w]; }
 
+typedef struct {
+    uint32_t wid;
+    int pid;
+    SurfaceBounds bounds;
+} Helper;
+
+static uint32_t selectHelper(SurfaceBounds host, const Helper rows[], size_t count) {
+    double best = -1;
+    uint32_t winner = 0;
+    for (size_t i = 0; i < count; ++i) {
+        double score = surfaceMatchScore(host, rows[i].bounds);
+        if (betterSurfaceMatch(score, rows[i].wid, best, winner)) {
+            best = score;
+            winner = rows[i].wid;
+        }
+    }
+    return winner;
+}
+
+static void testCompetingHosts(void) {
+    SurfaceBounds insetHost = {121, 85, 346, 150}, remote = {134, 98, 320, 124};
+    SurfaceBounds unrelated = {0, 0, 800, 450};
+    double inset = surfaceMatchScore(insetHost, remote);
+    double exact = surfaceMatchScore(remote, remote);
+    double other = surfaceMatchScore(unrelated, remote);
+    assert(inset > 0 && exact == 0 && other < 0);
+
+    // The first host allowed to bind wins, just like nextLinks.
+    for (int first = 0; first < 2; ++first) {
+        double scores[] = {inset, exact};
+        int winner = -1;
+        for (int i = first; winner < 0 && i < first + 2; ++i) {
+            int host = i % 2;
+            if (!reservedSurface(scores[host], scores[1 - host] == 0, other, false))
+                winner = host;
+        }
+        assert(winner == 1);
+    }
+
+    // The root is processed last and must have proof of hosting.
+    assert(reservedSurface(inset, false, exact, true));
+    assert(!reservedSurface(exact, false, exact, true));
+    assert(!reservedSurface(inset, false, exact, false));
+    assert(!reservedSurface(inset, false, other, true));
+}
+
+static void testSurfaces(void) {
+    SurfaceBounds popover = {121, 85, 346, 150}, document = {132, 61, 586, 488};
+    SurfaceBounds widget = {138, 67, 66, 20}, panel = {0, 0, 800, 450};
+    Helper service = {13275, 24331, {134, 98, 320, 124}};
+    Helper stale = {12119, 24331, {-1900, 327, 320, 124}};
+    Helper cached = {13272, 24331, {0, 400, 500, 500}};
+    struct {
+        SurfaceBounds host, remote;
+        double score;
+    } cases[] = {
+        {popover, service.bounds, 676},
+        {panel, panel, 0},
+        {document, widget, -1},
+        {popover, stale.bounds, -1},
+        {popover, cached.bounds, -1},
+        {document, service.bounds, -1},
+        {widget, widget, 0},
+        {widget, {139, 68, 64, 18}, -1},
+        {popover, {146, 98, 308, 124}, 1132},
+        {panel, {36, 20, 744, 410}, 2496},
+        {panel, {37, 0, 763, 450}, -1},
+        {panel, {21, 21, 779, 429}, -1},
+        {popover, {134, 104, 320, 112}, -1},
+        {panel, {-1, 0, 800, 450}, -1},
+        {panel, {0, 0, 801, 450}, -1},
+        {panel, {0, 0, 0, 450}, -1},
+        {{0, 0, -1, 450}, panel, -1},
+        {panel, {0, 0, 800, NAN}, -1},
+        {{0, 0, INFINITY, 450}, {0, 0, INFINITY, 450}, -1},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+        assert(surfaceMatchScore(cases[i].host, cases[i].remote) == cases[i].score);
+    assert(!dialogSized(widget.width, widget.height));
+
+    // First pass for host 13276 with all three service windows already present.
+    Helper rows[] = {stale, service, cached}, reordered[] = {cached, stale, service};
+    uint32_t remote = selectHelper(popover, rows, 3);
+    assert(remote == 13275 && selectHelper(popover, reordered, 3) == remote);
+    bool bound = serviceAlias(1, service.pid, 1, true, remote == service.wid);
+    bool admitted = dialogMember(true, bound, false, false);
+    bool shown = shownDialog(admitted, bound, false, false, dialogSized(popover.width, popover.height));
+    bool hosted = staysHosted(false, shown && bound, true);
+    assert(hosted);
+    HostedPick pick = pickHosted(FocusHosted, FocusGroup, false);
+    assert(hostedRoute(pick, bound, true, true, true, true, true) == KeyHID);
+    assert(hostedRoute(pick, bound, true, true, true, true, false) == KeyBlocked);
+
+    Helper exact = {14000, 24331, popover}, tied = {13000, 24331, service.bounds};
+    assert(selectHelper(popover, (Helper[]){service, exact}, 2) == exact.wid);
+    assert(selectHelper(popover, (Helper[]){exact, service}, 2) == exact.wid);
+    assert(selectHelper(popover, (Helper[]){service, tied}, 2) == tied.wid);
+    assert(selectHelper(popover, (Helper[]){tied, service}, 2) == tied.wid);
+}
+
 int main(void) {
+    testSurfaces();
+    testCompetingHosts();
     uint32_t parents[] = {0, 0, 1, 2, 5, 4};
     assert(attachedTo(3, 1, lookup, parents));
     assert(!attachedTo(4, 1, lookup, parents));
