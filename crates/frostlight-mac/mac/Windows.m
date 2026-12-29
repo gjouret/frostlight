@@ -1,8 +1,10 @@
 #import "Host.h"
 #import "WindowGeometry.h"
+#import "WindowLookup.h"
 #import "WindowMembership.h"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Security/Security.h>
+#import <os/log.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -37,6 +39,8 @@ static SharedState shared;
 static NSRunningApplication *owner;
 static NSSet<NSNumber *> *secondary, *members;
 static NSDictionary<NSNumber *, NSDictionary *> *aliases;
+// Shown helper-hosted windows, front to back. Published together with aliases.
+static NSArray<NSNumber *> *hosted;
 static NSMutableSet<NSNumber *> *seenOnScreen;
 static NSMutableDictionary<NSNumber *, NSNumber *> *appearedAt;
 static NSMutableSet<NSNumber *> *spawnedChildren;
@@ -182,6 +186,20 @@ static bool focused(void) { return owner.active && acceptsKeys(); }
 
 static KeyRoute currentRoute(void);
 
+static bool hosting(void) {
+    @synchronized(owner) {
+        return hosted.count > 0;
+    }
+}
+
+static bool activeForInput(void) {
+    if (hosting())
+        return keysReady(true, currentRoute(), false);
+    return focused() || keysReady(false, currentRoute(), false);
+}
+
+static bool clearable(void) { return !hosting() || mayClearBlocked(true, currentRoute()); }
+
 bool inputFocused(void) {
     if (!mirror.selected)
         return true;
@@ -189,7 +207,7 @@ bool inputFocused(void) {
         if (shared.prompt)
             return false;
     }
-    return focused() || currentRoute() == KeyHID;
+    return activeForInput();
 }
 
 static AXUIElementRef elementAtPoint(CGPoint point, float timeout) {
@@ -358,9 +376,7 @@ static bool liveAlias(NSDictionary *alias) {
         return false;
     pid_t pid = [alias[@"pid"] intValue];
     CGRect host, remote;
-    NSArray *rows = CFBridgingRelease(
-        CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, [alias[@"id"] unsignedIntValue]));
-    NSDictionary *row = rows.firstObject;
+    NSDictionary *row = anyWindowRow([alias[@"id"] unsignedIntValue]);
     return row && [row[(__bridge id)kCGWindowOwnerPID] intValue] == pid &&
            windowInfo([alias[@"host"] unsignedIntValue], true, true, &host, NULL, NULL) &&
            rowBounds(row, &remote) && CGRectEqualToRect(host, remote) && helperOf(pid);
@@ -372,22 +388,49 @@ static NSDictionary *aliasFor(CGWindowID wid) {
     }
 }
 
-// The only shown helper-hosted dialog, optionally restricted to one helper.
-static NSDictionary *soleAlias(pid_t pid) {
-    NSDictionary *found = nil;
+// The owner or a helper process acting for it.
+static bool insideGroup(pid_t pid) {
+    return pid > 0 && (pid == owner.processIdentifier || helperOf(pid));
+}
+
+static bool frontInside(void) {
+    return insideGroup(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier);
+}
+
+static bool hostedSurfaceAt(CGPoint point) {
+    NSDictionary *row = topAt(point);
+    return [row[(__bridge id)kCGWindowOwnerPID] intValue] == owner.processIdentifier &&
+           liveAlias(aliasFor([row[(__bridge id)kCGWindowNumber] unsignedIntValue]));
+}
+
+// Whether a point inside a hosted dialog is covered by a surface outside the group.
+static bool coveredHosted(CGPoint point) {
+    NSArray *hosts;
     @synchronized(owner) {
-        for (NSDictionary *alias in aliases.allValues) {
-            if (![alias[@"shown"] boolValue] || (pid && [alias[@"pid"] intValue] != pid))
-                continue;
-            if (found && found != alias)
-                return nil;
-            found = alias;
-        }
+        hosts = hosted;
     }
-    return found;
+    bool over = false;
+    for (NSNumber *h in hosts) {
+        CGRect r;
+        over = over || (windowInfo(h.unsignedIntValue, true, true, &r, NULL, NULL) &&
+                        CGRectContainsPoint(r, point));
+    }
+    if (!over)
+        return false;
+    NSDictionary *row = topAt(point);
+    NSNumber *top = row[(__bridge id)kCGWindowNumber];
+    bool member;
+    @synchronized(owner) {
+        member = top && [row[(__bridge id)kCGWindowOwnerPID] intValue] == owner.processIdentifier &&
+                 (top.unsignedIntValue == mirror.selected || [members containsObject:top] ||
+                  [secondary containsObject:top]);
+    }
+    return !knownHit(over, member);
 }
 
 static bool resolvesHit(AXUIElementRef element, CGPoint point) {
+    if (coveredHosted(point))
+        return false;
     pid_t pid = elementPID(element);
     bool own = pid == owner.processIdentifier;
     // Upstream's rule first, so ordinary clicks never depend on stacking.
@@ -395,7 +438,7 @@ static bool resolvesHit(AXUIElementRef element, CGPoint point) {
         element && (included(element) ||
                     included((__bridge AXUIElementRef)attribute(element, kAXWindowAttribute)) ||
                     included((__bridge AXUIElementRef)attribute(element, kAXTopLevelUIElementAttribute)));
-    if (known)
+    if (known && insideGroup(pid))
         return true;
     NSString *role = own ? attribute(element, kAXRoleAttribute) : nil;
     if ([role isEqual:@"AXMenuItem"] || [role isEqual:@"AXMenu"])
@@ -409,10 +452,64 @@ static bool resolvesHit(AXUIElementRef element, CGPoint point) {
         child = [row[(__bridge id)kCGWindowOwnerPID] intValue] == owner.processIdentifier &&
                 ([members containsObject:top] || [secondary containsObject:top]);
     }
-    NSDictionary *alias = aliasFor(top.unsignedIntValue);
-    bool verified = !own && pid > 0 && [alias[@"pid"] intValue] == pid && liveAlias(alias);
+    bool live = liveAlias(aliasFor(top.unsignedIntValue));
+    bool verified = live && !own && helperOf(pid);
     HitSource source = !element ? HitMissing : own ? HitOwner : verified ? HitService : HitForeign;
-    return memberHit(source, false, false, child, verified);
+    return memberHit(source, false, false, child || live, verified);
+}
+
+static FocusPlace placeOf(CGWindowID wid, NSArray *hosts, NSSet *group) {
+    if (!wid)
+        return FocusUnknown;
+    bool isHosted = [hosts containsObject:@(wid)];
+    bool inGroup = wid == mirror.selected || [group containsObject:@(wid)];
+    bool visible = false;
+    if (!isHosted && !inGroup) {
+        NSDictionary *row = anyWindowRow(wid);
+        CGRect r;
+        visible = [row[(__bridge id)kCGWindowIsOnscreen] boolValue] &&
+                  [row[(__bridge id)kCGWindowAlpha] doubleValue] > 0 && rowBounds(row, &r) &&
+                  [row[(__bridge id)kCGWindowLayer] intValue] >= 0;
+    }
+    return focusPlace(wid, isHosted, inGroup, visible);
+}
+
+static bool outsideWindows(NSSet *group) {
+    NSArray *rows = onScreenRows();
+    // The root itself should be listed; otherwise the list proves nothing.
+    if (!rows.count)
+        return true;
+    bool listed = false;
+    for (NSDictionary *row in rows) {
+        if ([row[(__bridge id)kCGWindowNumber] unsignedIntValue] == mirror.selected)
+            listed = true;
+        int layer = [row[(__bridge id)kCGWindowLayer] intValue];
+        NSNumber *number = row[(__bridge id)kCGWindowNumber];
+        CGRect r;
+        if (layer < 0 || layer >= CGWindowLevelForKey(kCGCursorWindowLevelKey) ||
+            number.unsignedIntValue == mirror.selected || [group containsObject:number] ||
+            [row[(__bridge id)kCGWindowAlpha] doubleValue] <= 0 || !rowBounds(row, &r))
+            continue;
+        if (insideGroup([row[(__bridge id)kCGWindowOwnerPID] intValue]))
+            return true;
+    }
+    return outsidePossible(listed, false);
+}
+
+// Record routing decisions when they change. Never records which keys.
+static KeyRoute noteRoute(KeyRoute route, const char *why, CGWindowID key, CGWindowID host,
+                          int app, int focus, int front) {
+    static NSString *last;
+    NSString *now = [NSString stringWithFormat:@"%s key=%u host=%u app=%d focus=%d front=%d", why,
+                                               key, host, app, focus, front];
+    @synchronized(owner) {
+        if ([now isEqualToString:last])
+            return route;
+        last = now;
+    }
+    os_log(OS_LOG_DEFAULT, "frostlight input route=%d owner=%d %{public}@", (int)route,
+           owner.processIdentifier, now);
+    return route;
 }
 
 static KeyRoute currentRoute(void) {
@@ -422,56 +519,55 @@ static KeyRoute currentRoute(void) {
     AXUIElementRef window = (__bridge AXUIElementRef)key;
     CGWindowID wid = identifier(window);
     pid_t pid = owner.processIdentifier;
-    pid_t keyPID = elementPID(window);
-    NSDictionary *alias = aliasFor(wid);
-    bool member = included(window);
+    NSArray<NSNumber *> *hosts;
+    NSDictionary<NSNumber *, NSDictionary *> *links;
+    NSMutableSet *group;
     @synchronized(owner) {
-        member = member || [members containsObject:@(wid)];
+        hosts = hosted;
+        links = aliases;
+        group = [NSMutableSet setWithSet:members ?: [NSSet set]];
+        if (secondary)
+            [group unionSet:secondary];
+        [group addObjectsFromArray:links.allKeys ?: @[]];
     }
-    if (!alias && !member) {
-        // Some helpers report no usable window for the focused sheet.
-        if (keyPID && keyPID != pid)
-            alias = soleAlias(keyPID);
-        else if (!wid) {
-            id inner = attribute(mirror.app, kAXFocusedUIElementAttribute);
-            pid_t innerPID = elementPID((__bridge AXUIElementRef)inner);
-            if (innerPID && innerPID != pid)
-                alias = soleAlias(innerPID);
-        }
-    } else if (!alias && wid == mirror.selected) {
-        // The parent may stay the reported window while its sheet has focus.
-        NSDictionary *sheet = soleAlias(0);
-        if (sheet && [sheet[@"attached"] boolValue])
-            alias = sheet;
+    if (!hosts.count) {
+        bool member = included(window) || [group containsObject:@(wid)];
+        return noteRoute(keyRoute(member, pid, 0, 0, 0, 0), member ? "owner" : "not-member", wid, 0,
+                         0, 0, 0);
     }
-    if (!alias)
-        return keyRoute(member, pid, 0, 0, 0, 0);
+    // Map a helper's own surface id to the window that hosts it.
+    CGWindowID (^hostOf)(CGWindowID) = ^CGWindowID(CGWindowID w) {
+        NSDictionary *link = w ? links[@(w)] : nil;
+        return link ? [link[@"host"] unsignedIntValue] : w;
+    };
+    CGWindowID keyHost = hostOf(wid);
+    id inner = attribute(mirror.app, kAXFocusedUIElementAttribute);
+    CGWindowID innerHost = hostOf(elementWindowID((__bridge AXUIElementRef)inner));
+    FocusPlace at = placeOf(keyHost, hosts, group), innerAt = placeOf(innerHost, hosts, group);
+    bool others = at == FocusUnknown && innerAt == FocusUnknown && outsideWindows(group);
+    HostedPick pick = pickHosted(at, innerAt, others);
+    if (pick == PickNone)
+        return noteRoute(KeyBlocked, "focus-outside", wid, 0, 0, 0, 0);
+    CGWindowID host = pick == PickWindow    ? keyHost
+                      : pick == PickElement ? innerHost
+                                            : hosts.firstObject.unsignedIntValue;
+    NSDictionary *alias = links[@(host)];
     if (!liveAlias(alias))
-        return keyRoute(member && keyPID == pid, pid, 0, 0, 0, 0);
-    pid_t service = [alias[@"pid"] intValue];
+        return noteRoute(KeyBlocked, "stale-helper", wid, host, 0, 0, 0);
     AXUIElementRef system = AXUIElementCreateSystemWide();
     AXUIElementSetMessagingTimeout(system, 0.2);
     id app = attribute(system, kAXFocusedApplicationAttribute);
     id focus = attribute(system, kAXFocusedUIElementAttribute);
     CFRelease(system);
-    CGWindowID actual = elementWindowID((__bridge AXUIElementRef)focus);
-    bool elsewhere = actual && actual != [alias[@"host"] unsignedIntValue] &&
-                     actual != [alias[@"id"] unsignedIntValue] && actual != mirror.selected;
-    if (elsewhere && elementPID((__bridge AXUIElementRef)focus) == service)
-        elsewhere = false;
-    if (elsewhere) {
-        @synchronized(owner) {
-            elsewhere = ![members containsObject:@(actual)] && ![secondary containsObject:@(actual)];
-        }
-    }
-    KeyRoute route = keyRoute(!elsewhere, pid, service, elementPID((__bridge AXUIElementRef)app),
-                              elementPID((__bridge AXUIElementRef)focus),
-                              NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier);
-    // Never lose delivery that upstream already allowed.
-    return !route && included(window) ? KeyOwner : route;
+    pid_t appPID = elementPID((__bridge AXUIElementRef)app);
+    pid_t focusPID = elementPID((__bridge AXUIElementRef)focus);
+    pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (placeOf(hostOf(elementWindowID((__bridge AXUIElementRef)focus)), hosts, group) == FocusOutside)
+        return noteRoute(KeyBlocked, "focus-outside", wid, host, appPID, focusPID, front);
+    KeyRoute route = hostedRoute(pick, true, insideGroup(front), appPID != 0, insideGroup(appPID),
+                                 focusPID != 0, insideGroup(focusPID));
+    return noteRoute(route, route ? "hosted" : "not-front", wid, host, appPID, focusPID, front);
 }
-
-static bool activeForInput(void) { return focused() || currentRoute() == KeyHID; }
 
 static CGRect desiredBounds;
 // Main queue only. Only a negotiated viewer can replace its capture.
@@ -977,6 +1073,12 @@ bool deliverInput(CGEventRef event, uint8_t kind, bool down) {
                 trackWindow();
             });
             current = currentRoute();
+            // Bring the app forward once, as a click would. Repeats never do.
+            if (!current && hosting() &&
+                !CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)) {
+                focusWindow();
+                current = currentRoute();
+            }
         }
         route = routePress(&held[key], current, down);
         if (!route) {
@@ -988,9 +1090,14 @@ bool deliverInput(CGEventRef event, uint8_t kind, bool down) {
         // Only an intentional press may bring the Mac window forward.
         if (kind != 'B' || !down)
             return false;
-        focusWindow();
-        if (!activeForInput())
-            return false;
+        CGPoint point = CGEventGetLocation(event);
+        bool direct = hosting() && pointerReady(false, true, true, frontInside(), hostedSurfaceAt(point));
+        if (!direct) {
+            focusWindow();
+            if (!activeForInput() &&
+                !(hosting() && pointerReady(false, true, true, frontInside(), hostedSurfaceAt(point))))
+                return false;
+        }
     }
     if ((kind == 'B' && down) || kind == 'W') {
         CGPoint point = CGEventGetLocation(event);
@@ -1011,7 +1118,8 @@ bool deliverInput(CGEventRef event, uint8_t kind, bool down) {
     }
     if (kind == 'K' || kind == 'B')
         atomic_store(down ? &lastPressNs : &lastReleaseNs, monotonicNs());
-    if ((!release && (kind == 'K' || kind == 'B')) || kind == 'W')
+    if (((!release && (kind == 'K' || kind == 'B')) || kind == 'W') &&
+        (kind == 'K' || clearable()))
         publishBlocked(0, 0, false);
     if (route == KeyOwner)
         CGEventPostToPid(owner.processIdentifier, event);
@@ -1028,8 +1136,11 @@ static CGSize pixels(CGSize points) {
 
 // Scan on-screen windows of the owning app in front-to-back order, updating
 // visibility provenance and returning visible rows strictly above `mirror.selected`.
+// One snapshot per tracking pass, so validation and scanning agree.
+static NSArray *passRows;
+
 static NSArray<NSDictionary *> *scanOwnerWindowsAbove(BOOL recordAppeared, double now) {
-    NSArray *allRows = onScreenRows();
+    NSArray *allRows = passRows ?: onScreenRows();
     NSMutableSet *agents = [NSMutableSet set];
     double last = MAX(atomic_load(&lastPressNs), atomic_load(&lastReleaseNs)) * 1e-9;
     bool inUse = visibleAgents && (recordAppeared || (last > 0 && now - last <= 5));
@@ -1107,7 +1218,21 @@ static NSArray *helperRows(void) {
 // Resolve inline attached UI (sheets, dialogs, popups) while spawning separate
 // viewer windows for floating panels (layer 3..100) and remote-triggered child
 // windows (layer 0) via the pure `classifyCompanion` policy.
-static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent) {
+// Collected during one tracking pass on the main queue.
+static NSMutableSet *nextMembers;
+static NSMutableDictionary *nextLinks;
+static NSMutableArray *nextHosted;
+
+static void bindAlias(NSDictionary *remote, NSNumber *host) {
+    NSDictionary *link = @{
+        @"id" : remote[(__bridge id)kCGWindowNumber],
+        @"host" : host,
+        @"pid" : remote[(__bridge id)kCGWindowOwnerPID],
+    };
+    nextLinks[link[@"id"]] = nextLinks[host] = link;
+}
+
+static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent, NSArray *before) {
     if (!mirror.window || owner.terminated) {
         mirror.wasFocused = false;
         mirror.modal = 0;
@@ -1118,10 +1243,6 @@ static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent) {
     NSArray<NSDictionary *> *above = scanOwnerWindowsAbove(active, now);
     wanted = promptID;
     if (!above.count) {
-        @synchronized(owner) {
-            members = nil;
-            aliases = nil;
-        }
         mirror.modal = 0;
         mirror.wasFocused =
             active && identifier((__bridge AXUIElementRef)attribute(
@@ -1134,8 +1255,7 @@ static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent) {
     bool dialog = focusedWid && focusedWid != mirror.selected && isDialog(key);
     NSDictionary *parents = windowParents([above valueForKey:(__bridge NSString *)kCGWindowNumber]);
     NSArray *helpers = helperRows();
-    NSMutableSet *children = [NSMutableSet set];
-    NSMutableDictionary *links = [NSMutableDictionary dictionary];
+    NSMutableSet *children = nextMembers;
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
     CGWindowID modal = 0;
     double lastPress = (double)atomic_load(&lastPressNs) * 1e-9;
@@ -1169,15 +1289,11 @@ static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent) {
                                       wasShown, dialogSized(rect.size.width, rect.size.height));
         if (admitted)
             [children addObject:number];
-        if (admitted && remote) {
-            NSDictionary *link = @{
-                @"id" : other,
-                @"host" : number,
-                @"pid" : remote[(__bridge id)kCGWindowOwnerPID],
-                @"shown" : @(showDialog),
-                @"attached" : @(attached)
-            };
-            links[other] = links[number] = link;
+        if (admitted && remote)
+            bindAlias(remote, number);
+        if (staysHosted([before containsObject:number], showDialog && remote, true)) {
+            [children addObject:number];
+            [nextHosted addObject:number];
         }
         if (showDialog) {
             [shownDialogs addObject:number];
@@ -1220,44 +1336,85 @@ static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent) {
             break;
         }
     }
-    @synchronized(owner) {
-        members = [children copy];
-        aliases = [links copy];
-    }
     mirror.modal = modal;
     mirror.wasFocused = (focusedWid == mirror.selected && active) || modal != 0;
     return result;
 }
 
+// Whether the root's own content is drawn by this helper.
+static bool helperContent(pid_t helper) {
+    id inner = attribute(mirror.app, kAXFocusedUIElementAttribute);
+    CGWindowID wid = elementWindowID((__bridge AXUIElementRef)inner);
+    if (elementPID((__bridge AXUIElementRef)inner) == helper &&
+        (wid == mirror.selected ||
+         identifier((__bridge AXUIElementRef)attribute((__bridge AXUIElementRef)inner,
+                                                       kAXWindowAttribute)) == mirror.selected))
+        return true;
+    for (id child in attribute(mirror.window, kAXChildrenAttribute))
+        if (elementPID((__bridge AXUIElementRef)child) == helper)
+            return true;
+    return false;
+}
+
 // The mirrored window can itself be a helper-hosted panel, such as Open.
 static NSDictionary<NSNumber *, NSValue *> *companions(CGRect parent) {
-    NSDictionary *result = companionsAbove(parent);
-    if (!mirror.window || owner.terminated)
-        return result;
-    static bool rootIsDialog, checked;
-    if (!checked) {
-        rootIsDialog = isDialog(mirror.window);
-        checked = true;
+    NSArray *before;
+    @synchronized(owner) {
+        before = hosted;
     }
-    if (!rootIsDialog)
-        return result;
-    for (NSDictionary *helper in helperRows()) {
-        CGRect r;
-        if (!rowBounds(helper, &r) || !CGRectEqualToRect(r, parent))
-            continue;
-        NSDictionary *link = @{
-            @"id" : helper[(__bridge id)kCGWindowNumber],
-            @"host" : @(mirror.selected),
-            @"pid" : helper[(__bridge id)kCGWindowOwnerPID],
-            @"shown" : @YES,
-            @"attached" : @NO
-        };
-        @synchronized(owner) {
-            NSMutableDictionary *links = aliases ? [aliases mutableCopy] : [NSMutableDictionary dictionary];
-            links[link[@"id"]] = links[link[@"host"]] = link;
-            aliases = [links copy];
+    passRows = nil;
+    if (before.count && mirror.window && !owner.terminated) {
+        bool listed = false;
+        NSArray *rows = onScreenRows();
+        for (NSDictionary *row in rows)
+            listed = listed || [row[(__bridge id)kCGWindowNumber] unsignedIntValue] == mirror.selected;
+        if (holdHosted(true, listed)) {
+            // Keep the markers but drop the bindings, so keys stay blocked.
+            @synchronized(owner) {
+                aliases = nil;
+            }
+            return @{};
         }
-        break;
+        passRows = rows;
+    }
+    nextMembers = [NSMutableSet set];
+    nextLinks = [NSMutableDictionary dictionary];
+    nextHosted = [NSMutableArray array];
+    NSDictionary *result = companionsAbove(parent, before);
+    passRows = nil;
+    if (mirror.window && !owner.terminated) {
+        NSNumber *root = @(mirror.selected);
+        // A hosted dialog that fell behind the root is still hosted.
+        for (NSNumber *old in before) {
+            if ([old isEqual:root] || [nextHosted containsObject:old] ||
+                !staysHosted(true, false, [seenOnScreen containsObject:old]))
+                continue;
+            [nextMembers addObject:old];
+            [nextHosted addObject:old];
+        }
+        // The helper proven to draw this root. Only it may be rebound without new proof.
+        static pid_t rootHelper;
+        bool was = [before containsObject:root], bound = false;
+        for (NSDictionary *helper in helperRows()) {
+            CGRect r;
+            if (!rowBounds(helper, &r) || !CGRectEqualToRect(r, parent))
+                continue;
+            pid_t pid = [helper[(__bridge id)kCGWindowOwnerPID] intValue];
+            if ((was && pid == rootHelper) || rootHosted(true, isDialog(mirror.window), false) ||
+                rootHosted(true, false, helperContent(pid))) {
+                rootHelper = pid;
+                bindAlias(helper, root);
+                bound = true;
+                break;
+            }
+        }
+        if (staysHosted(was, bound, true))
+            [nextHosted addObject:root];
+    }
+    @synchronized(owner) {
+        members = [nextMembers copy];
+        aliases = [nextLinks copy];
+        hosted = [nextHosted copy];
     }
     return result;
 }
@@ -1470,7 +1627,7 @@ void trackWindow(void) {
         candJoined = snap.blockedState == 1 && snap.blockedCandidate != 0 &&
                      [secondary containsObject:@(snap.blockedCandidate)];
     }
-    if (snap.blockedState != 0 && (candJoined || (!snap.blockedByHitTest && activeForInput()) ||
+    if (snap.blockedState != 0 && ((candJoined && clearable()) || (!snap.blockedByHitTest && activeForInput()) ||
                                    (snap.blockedByHitTest && monotonicSeconds() >= snap.blockedUntil))) {
         publishBlocked(0, 0, false);
     }

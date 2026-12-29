@@ -69,6 +69,9 @@ static inline bool memberHit(HitSource source, bool included, bool menu, bool to
     }
 }
 
+// Over a hosted dialog an AX hit counts only if the group is on top there.
+static inline bool knownHit(bool overHosted, bool topInGroup) { return !overHosted || topInGroup; }
+
 typedef enum { KeyBlocked, KeyOwner, KeyHID } KeyRoute;
 
 // Keys for a helper-hosted dialog use the HID path only while the owner or
@@ -82,6 +85,78 @@ static inline KeyRoute keyRoute(bool member, int owner, int service, int app, in
                    (front == owner || front == service)
                ? KeyHID
                : KeyBlocked;
+}
+
+// Where a reported focus window lies relative to this mirror's group.
+typedef enum { FocusUnknown, FocusHosted, FocusGroup, FocusOutside } FocusPlace;
+
+// An id that is neither in the group nor on screen proves nothing either way.
+static inline FocusPlace focusPlace(uint32_t wid, bool hosted, bool group, bool onScreen) {
+    if (!wid)
+        return FocusUnknown;
+    if (hosted)
+        return FocusHosted;
+    if (group)
+        return FocusGroup;
+    return onScreen ? FocusOutside : FocusUnknown;
+}
+
+typedef enum { PickNone, PickWindow, PickElement, PickFront } HostedPick;
+
+// Choose the helper-hosted dialog that receives keys. Focus outside the group
+// vetoes. Without any usable focus, require that nothing else could take keys.
+static inline HostedPick pickHosted(FocusPlace window, FocusPlace element, bool outsideWindows) {
+    if (window == FocusOutside || element == FocusOutside)
+        return PickNone;
+    if (window == FocusHosted)
+        return PickWindow;
+    if (element == FocusHosted)
+        return PickElement;
+    if (window == FocusGroup || element == FocusGroup)
+        return PickFront;
+    return outsideWindows ? PickNone : PickFront;
+}
+
+// An unavailable window list cannot rule out other windows.
+static inline bool outsidePossible(bool listed, bool found) { return !listed || found; }
+
+// Without a usable window list, keep hosted markers and drop their bindings.
+static inline bool holdHosted(bool hosting, bool listed) { return hosting && !listed; }
+
+// Once a shown window was hosted by a helper it stays hosted until it closes.
+static inline bool staysHosted(bool wasHosted, bool boundNow, bool onScreen) {
+    return onScreen && (wasHosted || boundNow);
+}
+
+static inline bool rootHosted(bool matches, bool dialog, bool helperContent) {
+    return matches && (dialog || helperContent);
+}
+
+// Keys for a hosted dialog never fall back to the owner's event queue: events
+// injected there skip the routing to the helper. 'inside' flags say the pid is
+// the owner or one of its verified helpers.
+static inline KeyRoute hostedRoute(HostedPick pick, bool live, bool frontInside, bool appKnown,
+                                   bool appInside, bool focusKnown, bool focusInside) {
+    if (pick == PickNone || !live || !frontInside)
+        return KeyBlocked;
+    if ((appKnown && !appInside) || (focusKnown && !focusInside))
+        return KeyBlocked;
+    return KeyHID;
+}
+
+static inline bool keysReady(bool hosting, KeyRoute route, bool ownerFocused) {
+    return hosting ? route == KeyHID : ownerFocused || route == KeyHID;
+}
+
+// A click may be what gives a hosted dialog focus. 'topHosted' means the
+// topmost surface at the point is a verified hosted surface of this group.
+static inline bool pointerReady(bool ready, bool hosting, bool press, bool frontInside,
+                                bool topHosted) {
+    return ready || (hosting && press && frontInside && topHosted);
+}
+
+static inline bool mayClearBlocked(bool hosting, KeyRoute route) {
+    return !hosting || route == KeyHID;
 }
 
 static inline KeyRoute routePress(KeyRoute *held, KeyRoute current, bool down) {

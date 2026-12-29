@@ -71,6 +71,7 @@ crates/frostlight-mac/mac/Unlock.m
 crates/frostlight-mac/mac/UnlockSession.h
 crates/frostlight-mac/mac/Video.m
 crates/frostlight-mac/mac/WindowGeometry.h
+crates/frostlight-mac/mac/WindowLookup.h
 crates/frostlight-mac/mac/WindowMembership.h
 crates/frostlight-mac/mac/Windows.m
 crates/frostlight-mac/src/host.rs
@@ -133,6 +134,7 @@ tests/corners.c
 tests/display.c
 tests/doctor
 tests/install-linux
+tests/lookup.m
 tests/manager.py
 tests/manager_fake.py
 tests/manager_fixture.py
