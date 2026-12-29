@@ -140,9 +140,13 @@ the Screen Sharing control channel:
 ### Dialogs in app streams
 
 An app stream treats sheets and other attached windows, modal dialogs that took
-focus from the streamed window, and panels hosted by that app's helper
-processes (such as Save and Open) as part of the stream. Windows of unrelated
-apps stay blocked.
+focus from the streamed window, and content that helper processes draw inside
+those windows (such as Save and Open) as part of the stream. Windows of
+unrelated apps stay blocked.
+
+Clicks are checked against WindowServer's own hit test. When the focused
+window, or a window attached to it, shows helper-drawn content, keys go
+through the system input path so macOS can forward them there.
 
 When a macOS permission prompt or similar system dialog appears while you are
 using an app stream, the stream shows that dialog instead of the app. Choose
