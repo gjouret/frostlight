@@ -4,6 +4,7 @@ mod audio;
 mod clipboard;
 mod codec;
 mod controls;
+mod dialog;
 mod display;
 mod geometry;
 mod keys;
@@ -476,7 +477,10 @@ fn render(
             }
         }
         let now = Instant::now();
-        if let Some(blocked) = update.blocked {
+        c.dialog.update(tx, update.dialog, update.pointer)?;
+        if c.dialog.banner.is_some() || update.dialog.is_some() {
+            change.repaint |= c.set_blocked(c.dialog.banner);
+        } else if let Some(blocked) = update.blocked {
             change.repaint |= c.set_blocked(blocked);
         }
         d.update_cursor(update.cursor, c.local_cursor, o.machine.settings.cursor);

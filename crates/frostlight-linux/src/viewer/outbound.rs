@@ -218,7 +218,7 @@ impl Sender {
             let mut before_drop =
                 keep_drop && q.normal.iter().any(|j| matches!(j, Job::Barrier(..)));
             q.normal.retain(|job| match job {
-                Job::Input(Command::Mute(_), _) => true,
+                Job::Input(Command::Mute(_) | Command::Dialog(0 | 1, ..), _) => true,
                 Job::Input(Command::Focus, _) => before_drop,
                 Job::Barrier(..) => {
                     before_drop = false;

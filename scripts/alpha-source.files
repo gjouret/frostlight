@@ -39,6 +39,7 @@ crates/frostlight-linux/src/viewer/audio.rs
 crates/frostlight-linux/src/viewer/clipboard.rs
 crates/frostlight-linux/src/viewer/codec.rs
 crates/frostlight-linux/src/viewer/controls.rs
+crates/frostlight-linux/src/viewer/dialog.rs
 crates/frostlight-linux/src/viewer/display.rs
 crates/frostlight-linux/src/viewer/geometry.rs
 crates/frostlight-linux/src/viewer/keys.rs
@@ -70,6 +71,7 @@ crates/frostlight-mac/mac/Unlock.m
 crates/frostlight-mac/mac/UnlockSession.h
 crates/frostlight-mac/mac/Video.m
 crates/frostlight-mac/mac/WindowGeometry.h
+crates/frostlight-mac/mac/WindowMembership.h
 crates/frostlight-mac/mac/Windows.m
 crates/frostlight-mac/src/host.rs
 crates/frostlight-mac/src/host/incoming.rs
@@ -90,6 +92,7 @@ crates/frostlight-session/src/settings.rs
 crates/frostlight-unlock/Cargo.toml
 crates/frostlight-unlock/src/auth.rs
 crates/frostlight-unlock/src/channel.rs
+crates/frostlight-unlock/src/control.rs
 crates/frostlight-unlock/src/main.rs
 crates/frostlight-unlock/src/password.rs
 crates/frostlight-unlock/src/probe.rs
@@ -133,6 +136,7 @@ tests/install-linux
 tests/manager.py
 tests/manager_fake.py
 tests/manager_fixture.py
+tests/membership.c
 tests/rate.c
 tests/run-mac
 tests/setup.m

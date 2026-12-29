@@ -498,6 +498,9 @@ fn last_unit_error(unit: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[path = "control.rs"]
+pub mod control;
+
 pub fn ensure_unlocked(machine: &Machine) -> Result<()> {
     let _lock = acquire_lock(machine)?;
     let unit = unit_name(machine);
@@ -516,6 +519,10 @@ pub fn ensure_unlocked(machine: &Machine) -> Result<()> {
         return Ok(());
     }
 
+    launch(machine, &unit, "serve")
+}
+
+fn launch(machine: &Machine, unit: &str, mode: &str) -> Result<()> {
     let exe = fs::canonicalize(env::current_exe().context("locating frostlight-unlock")?)
         .context("resolving frostlight-unlock path")?;
     let mut cmd = Command::new("systemd-run");
@@ -525,7 +532,7 @@ pub fn ensure_unlocked(machine: &Machine) -> Result<()> {
         "--collect",
         "--service-type=notify",
         "--unit",
-        &unit,
+        unit,
         "--property=RuntimeMaxSec=7d",
         "--property=TimeoutStartSec=5min",
         "--property=LimitCORE=0",
@@ -548,11 +555,11 @@ pub fn ensure_unlocked(machine: &Machine) -> Result<()> {
     }
     let status = cmd
         .arg(&exe)
-        .args(["--machine", &machine.selector(), "serve"])
+        .args(["--machine", &machine.selector(), mode])
         .status()
         .context("starting frostlight-unlock systemd user service")?;
     if !status.success() {
-        if let Some(detail) = last_unit_error(&unit) {
+        if let Some(detail) = last_unit_error(unit) {
             bail!("{detail}");
         }
         bail!("Mac unlock failed");
@@ -744,6 +751,24 @@ pub fn serve(machine: &Machine) -> Result<()> {
     };
     notify_ready()?;
 
+    monitor(
+        machine,
+        session_id,
+        &user,
+        unlock_display_id,
+        target_size,
+        &reader_alive,
+    )
+}
+
+fn monitor(
+    machine: &Machine,
+    session_id: u64,
+    user: &str,
+    unlock_display_id: u64,
+    target_size: (u32, u32),
+    reader_alive: &AtomicBool,
+) -> Result<()> {
     let mut query_errors = 0u32;
     loop {
         thread::sleep(MONITOR_INTERVAL);
@@ -763,7 +788,7 @@ pub fn serve(machine: &Machine) -> Result<()> {
                     break;
                 }
                 if !st.unlock_display_active(unlock_display_id, target_size) {
-                    eprintln!("Virtual display no longer active");
+                    eprintln!("Display no longer active");
                     break;
                 }
                 // `st.locked == None` (e.g. Secure Input active in a password

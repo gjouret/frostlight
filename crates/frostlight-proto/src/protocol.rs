@@ -40,6 +40,8 @@ pub enum Command {
     DragOut,
     Focus,
     Group,
+    // Capability ACK, dismiss, intent, offset confirmation, target confirmation.
+    Dialog(i32, i32, i32, i32, i32),
     Close,
     Mute(bool),
     Resize(Size),
@@ -56,6 +58,7 @@ impl fmt::Display for Command {
             Clipboard => write!(f, "C"),
             DragOut => write!(f, "D"),
             Focus => write!(f, "F"),
+            Dialog(op, g, id, x, y) => write!(f, "J {op} {g} {id} {x} {y}"),
             Group => write!(f, "G"),
             Close => write!(f, "Q"),
             Mute(b) => write!(f, "U {}", b as u8),
@@ -83,6 +86,17 @@ impl std::str::FromStr for Command {
             Some("C") => Clipboard,
             Some("D") => DragOut,
             Some("F") => Focus,
+            Some("J") => {
+                let (op, g, id, x, y) = (number()?, number()?, number()?, number()?, number()?);
+                ensure!(
+                    (0..=4).contains(&op)
+                        && g >= 0
+                        && id >= 0
+                        && u16::try_from(x).is_ok()
+                        && u16::try_from(y).is_ok()
+                );
+                Dialog(op, g, id, x, y)
+            }
             Some("G") => Group,
             Some("Q") => Close,
             Some("U") => {
@@ -152,6 +166,7 @@ mod tests {
             DragOut,
             Focus,
             Group,
+            Dialog(2, 1, 7, 65535, 0),
             Close,
             Mute(true),
             Resize(Size(640, 400)),

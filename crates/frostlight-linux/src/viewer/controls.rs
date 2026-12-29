@@ -195,6 +195,7 @@ impl WheelMotion {
 pub struct Controls {
     pub bar: Bar,
     pub keyboard: Keyboard,
+    pub dialog: super::dialog::Dialog,
     pub blocked: Option<BlockedBanner>,
     pub local_cursor: bool,
     pub allowed: bool,
@@ -316,6 +317,7 @@ impl Controls {
                 open: options.machine.settings.keyboard,
                 ..Default::default()
             },
+            dialog: super::dialog::Dialog::new(options, allowed),
             blocked: None,
             local_cursor: false,
             allowed,
@@ -544,6 +546,10 @@ impl Controls {
                     match self.blocked.and_then(|banner| banner.hit(size, x, y)) {
                         Some(BlockedAction::Focus) => self.send(tx, Command::Focus)?,
                         Some(BlockedAction::Admit) => self.send(tx, Command::Group)?,
+                        Some(BlockedAction::Enable) => self.dialog.open(true),
+                        Some(BlockedAction::Dismiss) if self.dialog.banner.is_some() => {
+                            self.dialog.dismiss(tx)?
+                        }
                         Some(BlockedAction::Dismiss) => self.blocked = None,
                         None => {}
                     }
@@ -556,6 +562,13 @@ impl Controls {
         } else if let Some((nx, ny)) = d.pointer(b.x, b.y, !b.down)
             && (1..=3).contains(&b.button)
         {
+            // Releases still reach the host, which drops those it never pressed.
+            if self.dialog.active() && b.down {
+                if b.button == 1 {
+                    self.dialog.click(tx, nx, ny)?;
+                }
+                return Ok(());
+            }
             if b.button == 1 {
                 self.dragging = b.down;
             }
@@ -610,6 +623,7 @@ impl Controls {
                 self.keyboard.pressed = None;
             }
             SDL_EVENT_WINDOW_FOCUS_LOST => {
+                self.dialog.cancel();
                 self.wheel = WheelMotion::default();
                 self.drops.clear();
                 self.shortcut = None;

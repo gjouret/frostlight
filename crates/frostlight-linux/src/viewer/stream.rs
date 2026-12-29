@@ -198,6 +198,8 @@ pub struct Update {
     pub geometry: u64,
     pub frame: Option<Frame>,
     pub cursor: Option<Shape>,
+    pub dialog: Option<super::dialog::Message>,
+    pub pointer: Option<super::dialog::Message>,
     pub blocked: Option<Option<BlockedKind>>,
     pub children: Vec<ChildWindow>,
     pub error: Option<anyhow::Error>,
@@ -332,6 +334,7 @@ impl Stream {
         );
         let (mut frame_id, mut audio_id, mut pong) = (0, 0, 0);
         let mut last_audio = None::<Instant>;
+        let mut dialogs = false;
         loop {
             let h = Header::read(r)?;
             self.writer_us
@@ -385,6 +388,30 @@ impl Stream {
                 END => {
                     self.publish(|p| p.closed = true);
                     return Ok(());
+                }
+                CAPABILITY => {
+                    if read_inline(r, h, CHUNK)? == b"dlg2" && !dialogs {
+                        tx.send(crate::protocol::Command::Dialog(0, 0, 0, 0, 0))?;
+                        dialogs = true;
+                    }
+                }
+                DIALOG | POINTER if dialogs => {
+                    let data = read_inline(r, h, 20)?;
+                    ensure!(data.len() == 20);
+                    let msg: [i32; 5] = std::array::from_fn(|i| {
+                        i32::from_be_bytes(data[i * 4..i * 4 + 4].try_into().unwrap())
+                    });
+                    ensure!(
+                        msg[1] > 0
+                            && msg[2] >= 0
+                            && u16::try_from(msg[3]).is_ok()
+                            && u16::try_from(msg[4]).is_ok()
+                    );
+                    if h.kind == DIALOG {
+                        self.publish(|p| p.dialog = Some(msg));
+                    } else {
+                        self.publish(|p| p.pointer = Some(msg));
+                    }
                 }
                 BLOCKED => {
                     let data = read_inline(r, h, 1)?;

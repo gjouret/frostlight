@@ -17,6 +17,9 @@ pub const PONG: [u8; 4] = *b"PNG2";
 pub const ERROR: [u8; 4] = *b"ERR2";
 pub const END: [u8; 4] = *b"END2";
 pub const NAK: [u8; 4] = *b"NAK2";
+pub const CAPABILITY: [u8; 4] = *b"cap2";
+pub const DIALOG: [u8; 4] = *b"dlg2";
+pub const POINTER: [u8; 4] = *b"ptr2";
 pub const BLOCKED: [u8; 4] = *b"blk2";
 pub const CHILD_WINDOW: [u8; 4] = *b"win2";
 

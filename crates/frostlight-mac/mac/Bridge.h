@@ -36,6 +36,7 @@ int32_t frostlightUnlockProbe(uint64_t sessionID, uint64_t displayID);
 
 // The stream's serial input reader owns command ordering and held input.
 // Native code marshals UI work to AppKit. muteAudio also sets startup mute.
+void dialogInput(int32_t op, int32_t g, int32_t request, int32_t x, int32_t y);
 bool inputFocused(void);
 void focusWindow(void);
 void admitBlockedWindow(void);

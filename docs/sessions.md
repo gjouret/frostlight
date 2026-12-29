@@ -137,6 +137,25 @@ the Screen Sharing control channel:
   so buttons never get stuck, and disconnecting or stopping `frostlight-unlock`
   falls back seamlessly to normal `CGEventPost` input.
 
+### Dialogs in app streams
+
+An app stream treats sheets and other attached windows, modal dialogs that took
+focus from the streamed window, and panels hosted by that app's helper
+processes (such as Save and Open) as part of the stream. Windows of unrelated
+apps stay blocked.
+
+When a macOS permission prompt or similar system dialog appears while you are
+using an app stream, the stream shows that dialog instead of the app. Choose
+**Enable trusted input** to open a pointer-only Screen Sharing channel, or run
+`frostlight unlock --machine <alias> control`. An already running unlock
+service is reused. The channel asks for the Mac password, never types it on the
+Mac and creates no virtual display. Each click is sent only after the Mac
+confirms that the pointer reached the dialog. **Dismiss** returns to the app.
+Keyboard input is not forwarded to these dialogs.
+
+`FROSTLIGHT_CONTROL_COMMAND` can name an absolute path to a helper that is run
+with `--machine <id> control` instead of `frostlight-unlock`.
+
 ### Controls and debugging
 
 - **Disable Screen Sharing click routing:** Run the viewer with

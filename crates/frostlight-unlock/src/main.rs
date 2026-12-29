@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use frostlight_session::settings::{Machines, machine_args};
 use std::env;
 
-const USAGE: &str = "usage: frostlight unlock [--machine HOST_OR_ID] <ensure|status|stop|serve|click X Y [left|right|middle]>";
+const USAGE: &str = "usage: frostlight unlock [--machine HOST_OR_ID] <ensure|control|status|stop|serve|click X Y [left|right|middle]>";
 
 fn main() -> Result<()> {
     let raw: Vec<String> = env::args().skip(1).collect();
@@ -23,6 +23,8 @@ fn main() -> Result<()> {
 
     match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["ensure"] => service::ensure_unlocked(machine),
+        ["control"] => service::control::start(machine),
+        ["serve-control"] => service::control::serve(machine),
         ["status"] => service::status(machine),
         ["stop"] => service::stop(machine),
         ["serve"] => service::serve(machine),

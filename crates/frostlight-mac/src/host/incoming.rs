@@ -107,6 +107,7 @@ fn current_input(cmd: Command, g: u64, actual: u64) -> bool {
         || matches!(
             cmd,
             Reset
+                | Dialog(0 | 1, ..)
                 | Focus
                 | Group
                 | Close
@@ -125,6 +126,8 @@ fn stale_press_and_release() {
     assert!(current_input(Command::Focus, 3, 4));
     assert!(current_input(Command::Group, 3, 4));
     assert!(current_input(Command::Close, 3, 4));
+    assert!(current_input(Command::Dialog(0, 0, 0, 0, 0), 0, 4));
+    assert!(!current_input(Command::Dialog(2, 1, 1, 0, 0), 3, 4));
     assert!(!current_input(Command::Move(1, 1, 0), 0, 1));
 }
 

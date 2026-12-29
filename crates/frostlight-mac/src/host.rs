@@ -19,6 +19,7 @@ use std::{
 
 unsafe extern "C" {
     fn frostlightSetup();
+    fn dialogInput(op: i32, g: i32, id: i32, x: i32, y: i32);
     fn inputFocused() -> bool;
     fn frostlightPatternAudio();
     fn frostlightMirror(bundle: *const std::ffi::c_char, rate: i32, allowed: bool);
@@ -334,6 +335,9 @@ extern "C" fn frostlightRead(screen: u32, allowed: bool) {
                     unsafe { beginCopy(true) };
                     input.apply(cmd, emit);
                 }
+                Command::Dialog(op, g, id, x, y) if allowed && input.window => unsafe {
+                    dialogInput(op, g, id, x, y)
+                },
                 Command::Focus if allowed => unsafe { focusWindow() },
                 Command::Group if allowed => unsafe { admitBlockedWindow() },
                 Command::Close if allowed => unsafe { closeWindow() },

@@ -36,6 +36,7 @@ fn main() {
     println!("cargo:rerun-if-changed={prefix}/lib/libopus.a");
     println!("cargo:rustc-link-arg={prefix}/lib/libopus.a");
     for lib in [
+        "Security",
         "SystemConfiguration",
         "IOKit",
         "QuartzCore",

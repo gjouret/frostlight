@@ -50,6 +50,15 @@ much more access than the window on screen suggests.
   concurrent local input. Use `--view-only` to suppress remote input
   and transfers. Opening an app or creating a virtual display can still
   change the desktop. An SSH user can request a different session.
+- **Dialogs in app streams.** Input reaches attached and modal windows of the
+  streamed app and helper processes that macOS attributes to that app. Keys for
+  helper-hosted panels use the system input path only while that app or helper
+  has focus. A new system dialog from an Apple-signed background agent is shown
+  in the app stream that was in use. macOS does not say which app caused it, so
+  check the requesting app before approving. Clicks on it need an explicit
+  action to start a pointer-only Screen Sharing channel (or an existing unlock
+  service) and a verified pointer position. The dialog can close between that
+  check and the click. `FROSTLIGHT_UNLOCK_INPUT=0` disables this.
 - **Clipboard and files.** Transfers are enabled by default for interactive
   streams. Either endpoint can replace clipboard contents. A connected
   viewer trusts incoming clipboard messages without asking separately for

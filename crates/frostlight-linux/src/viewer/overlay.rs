@@ -7,11 +7,17 @@ use std::f64::consts::{FRAC_PI_2 as HALF, PI};
 pub enum BlockedKind {
     SameApp,
     OtherApp,
+    Enable,
+    Connecting,
+    Unavailable,
+    Trusted,
+    Missed,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockedAction {
     Focus,
     Admit,
+    Enable,
     Dismiss,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,6 +44,14 @@ impl BlockedBanner {
                 (BlockedAction::Admit, "Show window", Rect(154., 38., 124., 22.)),
                 (BlockedAction::Dismiss, "Dismiss", Rect(286., 38., 112., 22.)),
             ],
+            BlockedKind::Enable => &[
+                (BlockedAction::Enable, "Enable trusted input", Rect(38., 38., 192., 22.)),
+                (BlockedAction::Dismiss, "Dismiss", Rect(240., 38., 132., 22.)),
+            ],
+            BlockedKind::Connecting
+            | BlockedKind::Unavailable
+            | BlockedKind::Trusted
+            | BlockedKind::Missed => &[(BlockedAction::Dismiss, "Dismiss", Rect(144., 38., 132., 22.))],
             BlockedKind::OtherApp => &[
                 (BlockedAction::Focus, "Bring forward", Rect(76., 38., 136., 22.)),
                 (BlockedAction::Dismiss, "Dismiss", Rect(220., 38., 124., 22.)),
@@ -65,6 +79,11 @@ pub fn blocked(banner: BlockedBanner) -> Result<ImageSurface> {
     panel(&c, Rect(6., 4., 408., 64.), 14.)?;
     let title = match banner.kind {
         BlockedKind::SameApp => "Another window in this app is blocking input",
+        BlockedKind::Enable => "Mac system dialog · Verify before approving",
+        BlockedKind::Connecting => "Connecting to Screen Sharing…",
+        BlockedKind::Unavailable => "Cannot click this dialog · Use Desktop",
+        BlockedKind::Trusted => "System dialog · Verify the requesting app",
+        BlockedKind::Missed => "Could not verify click · Try again or use Desktop",
         BlockedKind::OtherApp => "Another Mac window is blocking input",
     };
     c.set_source_rgb(0.95, 0.96, 1.);
@@ -72,7 +91,7 @@ pub fn blocked(banner: BlockedBanner) -> Result<ImageSurface> {
     for &(action, label, rect) in banner.buttons() {
         let hovered = banner.hover == Some(action);
         match action {
-            BlockedAction::Focus => {
+            BlockedAction::Enable | BlockedAction::Focus => {
                 c.set_source_rgba(0.24, 0.50, 0.88, if hovered { 0.55 } else { 0.36 });
             }
             BlockedAction::Admit => {

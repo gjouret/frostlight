@@ -1,6 +1,10 @@
 #import "Host.h"
 #import "WindowGeometry.h"
+#import "WindowMembership.h"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <Security/Security.h>
+#include <arpa/inet.h>
+#include <dlfcn.h>
 #include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,7 +27,7 @@ typedef struct {
 typedef struct {
     CGRect bounds;
     uint8_t blockedState;
-    bool blockedByHitTest;
+    bool blockedByHitTest, prompt;
     double blockedUntil;
     CGWindowID blockedCandidate;
 } SharedState;
@@ -31,7 +35,8 @@ typedef struct {
 static MirrorState mirror;
 static SharedState shared;
 static NSRunningApplication *owner;
-static NSSet<NSNumber *> *secondary;
+static NSSet<NSNumber *> *secondary, *members;
+static NSDictionary<NSNumber *, NSDictionary *> *aliases;
 static NSMutableSet<NSNumber *> *seenOnScreen;
 static NSMutableDictionary<NSNumber *, NSNumber *> *appearedAt;
 static NSMutableSet<NSNumber *> *spawnedChildren;
@@ -39,6 +44,7 @@ static NSMutableSet<NSNumber *> *unshareable;
 static atomic_uint_least64_t lastPressNs, lastReleaseNs;
 
 static uint64_t monotonicNs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
 static double monotonicSeconds(void) { return (double)monotonicNs() * 1e-9; }
 
 static bool rowBounds(NSDictionary *row, CGRect *rect) {
@@ -58,8 +64,7 @@ static bool windowInfo(CGWindowID wid, bool requireVisible, bool requireNonEmpty
         return false;
     if (requireVisible) {
         NSNumber *onScreen = row[(__bridge id)kCGWindowIsOnscreen];
-        if ((onScreen && !onScreen.boolValue) ||
-            [row[(__bridge id)kCGWindowAlpha] doubleValue] <= 0)
+        if ((onScreen && !onScreen.boolValue) || [row[(__bridge id)kCGWindowAlpha] doubleValue] <= 0)
             return false;
     }
     if (!CGRectMakeWithDictionaryRepresentation(
@@ -87,9 +92,8 @@ static void spawnChildWindow(CGWindowID wid, BOOL floating, NSString *title) {
     NSString *cleanTitle = cleanField(title);
     if (!cleanTitle.length)
         cleanTitle = appName;
-    NSString *payload = [NSString
-        stringWithFormat:@"%u\t%d\t%@\t%@\t%@", wid, owner.processIdentifier,
-                         floating ? @"float" : @"tile", appName, cleanTitle];
+    NSString *payload = [NSString stringWithFormat:@"%u\t%d\t%@\t%@\t%@", wid, owner.processIdentifier,
+                                                   floating ? @"float" : @"tile", appName, cleanTitle];
     NSData *data = [payload dataUsingEncoding:NSUTF8StringEncoding];
     if (data.length > 0 && data.length <= 1024)
         frostlightRecord(RECORD_CHILD_WINDOW, data.bytes, data.length);
@@ -120,13 +124,6 @@ static void publishBlocked(uint8_t state, CGWindowID candidate, bool byHitTest) 
         frostlightRecord(RECORD_BLOCKED, &state, sizeof(state));
 }
 
-static void refreshWindowsAsync(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (mirror.selected && owner && !owner.terminated)
-            trackWindow();
-    });
-}
-
 static id attribute(AXUIElementRef element, CFStringRef key) {
     CFTypeRef value = NULL;
     if (!element || AXUIElementCopyAttributeValue(element, key, &value) != kAXErrorSuccess)
@@ -152,8 +149,7 @@ static void attachInput(void) {
         }
     }
     // Floating panels (e.g. QLPreviewPanel) can be omitted from AXWindows.
-    for (id key in @[ (__bridge id)kAXFocusedWindowAttribute,
-                      (__bridge id)kAXMainWindowAttribute ]) {
+    for (id key in @[ (__bridge id)kAXFocusedWindowAttribute, (__bridge id)kAXMainWindowAttribute ]) {
         id candidate = attribute(mirror.app, (__bridge CFStringRef)key);
         AXUIElementRef element = (__bridge AXUIElementRef)candidate;
         if (identifier(element) == mirror.selected) {
@@ -184,7 +180,17 @@ static bool acceptsKeys(void) {
 
 static bool focused(void) { return owner.active && acceptsKeys(); }
 
-bool inputFocused(void) { return !mirror.selected || focused(); }
+static KeyRoute currentRoute(void);
+
+bool inputFocused(void) {
+    if (!mirror.selected)
+        return true;
+    @synchronized(owner) {
+        if (shared.prompt)
+            return false;
+    }
+    return focused() || currentRoute() == KeyHID;
+}
 
 static AXUIElementRef elementAtPoint(CGPoint point, float timeout) {
     AXUIElementRef system = AXUIElementCreateSystemWide();
@@ -212,8 +218,7 @@ static void reportFocusBlocked(void) {
     if (!owner || owner.terminated)
         return;
     if (owner.active && mirror.app) {
-        AXUIElementRef key =
-            (__bridge AXUIElementRef)attribute(mirror.app, kAXFocusedWindowAttribute);
+        AXUIElementRef key = (__bridge AXUIElementRef)attribute(mirror.app, kAXFocusedWindowAttribute);
         CGWindowID wid = identifier(key);
         if (candidateAdmittable(wid, NULL, NULL)) {
             publishBlocked(1, wid, false);
@@ -247,13 +252,532 @@ static void reportHitBlocked(AXUIElementRef element) {
     publishBlocked(2, 0, true);
 }
 
+static pid_t elementPID(AXUIElementRef element) {
+    pid_t pid = 0;
+    return element && AXUIElementGetPid(element, &pid) == kAXErrorSuccess ? pid : 0;
+}
+
+static bool isDialog(AXUIElementRef window) {
+    NSString *sub = attribute(window, kAXSubroleAttribute);
+    return [sub isEqual:@"AXDialog"] || [sub isEqual:@"AXSystemDialog"] ||
+           [attribute(window, kAXRoleAttribute) isEqual:@"AXSheet"] ||
+           [attribute(window, kAXModalAttribute) boolValue];
+}
+
+static pid_t responsible(pid_t pid) {
+    static pid_t (*lookup)(pid_t);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lookup = dlsym(RTLD_DEFAULT, "responsibility_get_pid_responsible_for_pid");
+    });
+    return lookup ? lookup(pid) : 0;
+}
+
+// Load as a unit. The iterator is a private ABI, never a build dependency.
+static NSDictionary *windowParents(NSArray *ids) {
+    static int (*connection)(void);
+    static CFTypeRef (*query)(int, CFArrayRef, int), (*windows)(CFTypeRef);
+    static bool (*advance)(CFTypeRef);
+    static uint32_t (*wid)(CFTypeRef), (*parent)(CFTypeRef);
+    static int (*pid)(CFTypeRef);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *lib = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+                           RTLD_LAZY | RTLD_LOCAL);
+        if (!lib)
+            return;
+        connection = dlsym(lib, "SLSMainConnectionID");
+        query = dlsym(lib, "SLSWindowQueryWindows");
+        windows = dlsym(lib, "SLSWindowQueryResultCopyWindows");
+        advance = dlsym(lib, "SLSWindowIteratorAdvance");
+        wid = dlsym(lib, "SLSWindowIteratorGetWindowID");
+        parent = dlsym(lib, "SLSWindowIteratorGetParentID");
+        pid = dlsym(lib, "SLSWindowIteratorGetPID");
+    });
+    if (!ids.count || !connection || !query || !windows || !advance || !wid || !parent || !pid)
+        return @{};
+    CFTypeRef result = query(connection(), (__bridge CFArrayRef)ids, (int)ids.count);
+    CFTypeRef it = result ? windows(result) : NULL;
+    NSMutableDictionary *index = [NSMutableDictionary dictionary];
+    if (it) {
+        while (advance(it)) {
+            if (pid(it) == owner.processIdentifier && parent(it))
+                index[@(wid(it))] = @(parent(it));
+        }
+        CFRelease(it);
+    }
+    if (result)
+        CFRelease(result);
+    return index;
+}
+
+static uint32_t lookupParent(void *index, uint32_t wid) {
+    return [((__bridge NSDictionary *)index)[@(wid)] unsignedIntValue];
+}
+
+static NSArray *onScreenRows(void) {
+    return CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+}
+
+static CGRect displayAt(CGRect rect) {
+    CGDirectDisplayID display = 0;
+    uint32_t count = 0;
+    CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    if (CGGetDisplaysWithPoint(center, 1, &display, &count) != kCGErrorSuccess || !count)
+        return CGRectZero;
+    return CGDisplayBounds(display);
+}
+
+// Frontmost interactive surface at a point.
+static NSDictionary *topAt(CGPoint point) {
+    for (NSDictionary *row in onScreenRows()) {
+        int layer = [row[(__bridge id)kCGWindowLayer] intValue];
+        CGRect r;
+        if (layer < 0 || layer >= CGWindowLevelForKey(kCGCursorWindowLevelKey) ||
+            [row[(__bridge id)kCGWindowAlpha] doubleValue] <= 0 || !rowBounds(row, &r) ||
+            !CGRectContainsPoint(r, point))
+            continue;
+        return row;
+    }
+    return nil;
+}
+
+static bool helperOf(pid_t pid) {
+    if (pid <= 0 || pid == owner.processIdentifier || responsible(pid) != owner.processIdentifier)
+        return false;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    return app && serviceAlias(owner.processIdentifier, pid, owner.processIdentifier,
+                               app.activationPolicy != NSApplicationActivationPolicyRegular, true);
+}
+
+// The service's own surface can be off-screen. Bind PID and both window
+// identities to the same bounds, then recheck them at delivery.
+static bool liveAlias(NSDictionary *alias) {
+    if (!alias)
+        return false;
+    pid_t pid = [alias[@"pid"] intValue];
+    CGRect host, remote;
+    NSArray *rows = CFBridgingRelease(
+        CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, [alias[@"id"] unsignedIntValue]));
+    NSDictionary *row = rows.firstObject;
+    return row && [row[(__bridge id)kCGWindowOwnerPID] intValue] == pid &&
+           windowInfo([alias[@"host"] unsignedIntValue], true, true, &host, NULL, NULL) &&
+           rowBounds(row, &remote) && CGRectEqualToRect(host, remote) && helperOf(pid);
+}
+
+static NSDictionary *aliasFor(CGWindowID wid) {
+    @synchronized(owner) {
+        return wid ? aliases[@(wid)] : nil;
+    }
+}
+
+// The only shown helper-hosted dialog, optionally restricted to one helper.
+static NSDictionary *soleAlias(pid_t pid) {
+    NSDictionary *found = nil;
+    @synchronized(owner) {
+        for (NSDictionary *alias in aliases.allValues) {
+            if (![alias[@"shown"] boolValue] || (pid && [alias[@"pid"] intValue] != pid))
+                continue;
+            if (found && found != alias)
+                return nil;
+            found = alias;
+        }
+    }
+    return found;
+}
+
+static bool resolvesHit(AXUIElementRef element, CGPoint point) {
+    pid_t pid = elementPID(element);
+    bool own = pid == owner.processIdentifier;
+    // Upstream's rule first, so ordinary clicks never depend on stacking.
+    bool known =
+        element && (included(element) ||
+                    included((__bridge AXUIElementRef)attribute(element, kAXWindowAttribute)) ||
+                    included((__bridge AXUIElementRef)attribute(element, kAXTopLevelUIElementAttribute)));
+    if (known)
+        return true;
+    NSString *role = own ? attribute(element, kAXRoleAttribute) : nil;
+    if ([role isEqual:@"AXMenuItem"] || [role isEqual:@"AXMenu"])
+        return true;
+    NSDictionary *row = topAt(point);
+    NSNumber *top = row[(__bridge id)kCGWindowNumber];
+    if (!top)
+        return false;
+    bool child;
+    @synchronized(owner) {
+        child = [row[(__bridge id)kCGWindowOwnerPID] intValue] == owner.processIdentifier &&
+                ([members containsObject:top] || [secondary containsObject:top]);
+    }
+    NSDictionary *alias = aliasFor(top.unsignedIntValue);
+    bool verified = !own && pid > 0 && [alias[@"pid"] intValue] == pid && liveAlias(alias);
+    HitSource source = !element ? HitMissing : own ? HitOwner : verified ? HitService : HitForeign;
+    return memberHit(source, false, false, child, verified);
+}
+
+static KeyRoute currentRoute(void) {
+    if (!mirror.window || owner.terminated)
+        return KeyBlocked;
+    id key = attribute(mirror.app, kAXFocusedWindowAttribute);
+    AXUIElementRef window = (__bridge AXUIElementRef)key;
+    CGWindowID wid = identifier(window);
+    pid_t pid = owner.processIdentifier;
+    pid_t keyPID = elementPID(window);
+    NSDictionary *alias = aliasFor(wid);
+    bool member = included(window);
+    @synchronized(owner) {
+        member = member || [members containsObject:@(wid)];
+    }
+    if (!alias && !member) {
+        // Some helpers report no usable window for the focused sheet.
+        if (keyPID && keyPID != pid)
+            alias = soleAlias(keyPID);
+        else if (!wid) {
+            id inner = attribute(mirror.app, kAXFocusedUIElementAttribute);
+            pid_t innerPID = elementPID((__bridge AXUIElementRef)inner);
+            if (innerPID && innerPID != pid)
+                alias = soleAlias(innerPID);
+        }
+    } else if (!alias && wid == mirror.selected) {
+        // The parent may stay the reported window while its sheet has focus.
+        NSDictionary *sheet = soleAlias(0);
+        if (sheet && [sheet[@"attached"] boolValue])
+            alias = sheet;
+    }
+    if (!alias)
+        return keyRoute(member, pid, 0, 0, 0, 0);
+    if (!liveAlias(alias))
+        return keyRoute(member && keyPID == pid, pid, 0, 0, 0, 0);
+    pid_t service = [alias[@"pid"] intValue];
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    AXUIElementSetMessagingTimeout(system, 0.2);
+    id app = attribute(system, kAXFocusedApplicationAttribute);
+    id focus = attribute(system, kAXFocusedUIElementAttribute);
+    CFRelease(system);
+    CGWindowID actual = elementWindowID((__bridge AXUIElementRef)focus);
+    bool elsewhere = actual && actual != [alias[@"host"] unsignedIntValue] &&
+                     actual != [alias[@"id"] unsignedIntValue] && actual != mirror.selected;
+    if (elsewhere && elementPID((__bridge AXUIElementRef)focus) == service)
+        elsewhere = false;
+    if (elsewhere) {
+        @synchronized(owner) {
+            elsewhere = ![members containsObject:@(actual)] && ![secondary containsObject:@(actual)];
+        }
+    }
+    KeyRoute route = keyRoute(!elsewhere, pid, service, elementPID((__bridge AXUIElementRef)app),
+                              elementPID((__bridge AXUIElementRef)focus),
+                              NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier);
+    // Never lose delivery that upstream already allowed.
+    return !route && included(window) ? KeyOwner : route;
+}
+
+static bool activeForInput(void) { return focused() || currentRoute() == KeyHID; }
+
+static CGRect desiredBounds;
+// Main queue only. Only a negotiated viewer can replace its capture.
+static bool negotiated;
+static NSMutableSet<NSNumber *> *visibleAgents, *shownDialogs;
+static NSMutableDictionary<NSNumber *, NSNumber *> *eligibleAgents;
+static CGWindowID promptID, isolated, wanted;
+static pid_t promptPID;
+static int32_t generation, mode;
+static CGRect promptBounds, viewBounds, mainBounds;
+static AxisMap mapX, mapY;
+static bool calibrated;
+
+enum { StepTarget, StepProbe, StepMeasure };
+static struct {
+    int32_t request, phase;
+    int step, corrections;
+    CGPoint target, before, first;
+    int32_t nx, ny, fx, fy;
+    bool checking;
+    double expires;
+} intent;
+
+static bool appleAgent(pid_t pid) {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!app || pid == getpid() || app.activationPolicy == NSApplicationActivationPolicyRegular)
+        return false;
+    SecCodeRef code = NULL;
+    SecRequirementRef requirement = NULL;
+    NSDictionary *attrs = @{(__bridge id)kSecGuestAttributePid : @(pid)};
+    bool ok = SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attrs, kSecCSDefaultFlags,
+                                             &code) == errSecSuccess &&
+              SecRequirementCreateWithString(CFSTR("anchor apple"), kSecCSDefaultFlags, &requirement) ==
+                  errSecSuccess &&
+              SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess;
+    if (code)
+        CFRelease(code);
+    if (requirement)
+        CFRelease(requirement);
+    return ok;
+}
+
+static id agentWindow(pid_t pid, CGWindowID wid) {
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(app, 0.2);
+    id key = attribute(app, kAXFocusedWindowAttribute);
+    if (identifier((__bridge AXUIElementRef)key) != wid) {
+        key = nil;
+        for (id item in attribute(app, kAXWindowsAttribute)) {
+            if (identifier((__bridge AXUIElementRef)item) == wid) {
+                key = item;
+                break;
+            }
+        }
+    }
+    CFRelease(app);
+    return key;
+}
+
+static void dialogRecord(uint32_t tag, int32_t op, int32_t request, int32_t x, int32_t y) {
+    uint32_t fields[] = {htonl(op), htonl(generation), htonl(request), htonl(x), htonl(y)};
+    frostlightRecord(tag, (const uint8_t *)fields, sizeof(fields));
+}
+
+static void showPrompt(int32_t state, CGRect frame, CGRect view) {
+    CGRect main = CGDisplayBounds(CGMainDisplayID());
+    if (mode == state && CGRectEqualToRect(frame, promptBounds) &&
+        CGRectEqualToRect(view, viewBounds) && (!state || CGRectEqualToRect(main, mainBounds)))
+        return;
+    generation = generation == INT32_MAX ? 1 : generation + 1;
+    mode = state;
+    promptBounds = frame;
+    viewBounds = view;
+    mainBounds = main;
+    calibrated = false;
+    intent.request = 0;
+    @synchronized(owner) {
+        shared.prompt = state != 0;
+    }
+    publishBlocked(0, 0, false);
+    dialogRecord(RECORD_DIALOG, state, 0, 0, 0);
+}
+
+static bool validPromptHit(CGPoint point) {
+    if (mode != 1 || !promptID || isolated != promptID || sessionLocked() ||
+        !CGRectEqualToRect(mainBounds, CGDisplayBounds(CGMainDisplayID())) ||
+        !CGRectContainsPoint(mainBounds, point) || !CGRectContainsPoint(promptBounds, point))
+        return false;
+    NSDictionary *row = topAt(point);
+    CGRect frame;
+    if ([row[(__bridge id)kCGWindowNumber] unsignedIntValue] != promptID ||
+        [row[(__bridge id)kCGWindowOwnerPID] intValue] != promptPID || !rowBounds(row, &frame) ||
+        !CGRectEqualToRect(frame, promptBounds))
+        return false;
+    // Protected prompts may hide their elements; a foreign element still blocks.
+    AXUIElementRef hit = elementAtPoint(point, 0.2);
+    bool ok = !hit || elementPID(hit) == promptPID;
+    if (hit)
+        CFRelease(hit);
+    return ok;
+}
+
+static bool cursorAt(CGPoint *p) {
+    CGEventRef event = CGEventCreate(NULL);
+    if (!event)
+        return false;
+    *p = CGEventGetLocation(event);
+    CFRelease(event);
+    return true;
+}
+
+static bool near(CGPoint a, CGPoint b) { return hypot(a.x - b.x, a.y - b.y) <= 3; }
+
+static void endIntent(bool click) {
+    dialogRecord(RECORD_POINTER, click ? 5 : 0, intent.request, click ? intent.nx : 0,
+                 click ? intent.ny : 0);
+    if (!click)
+        calibrated = false;
+    intent.request = 0;
+    intent.checking = false;
+}
+
+static void moveIntent(int step, int32_t nx, int32_t ny) {
+    if (!cursorAt(&intent.before)) {
+        endIntent(false);
+        return;
+    }
+    intent.step = step;
+    intent.nx = nx;
+    intent.ny = ny;
+    intent.phase = step == StepTarget ? 4 : 3;
+    intent.checking = false;
+    dialogRecord(RECORD_POINTER, intent.phase, intent.request, nx, ny);
+}
+
+static void aimIntent(void) {
+    int32_t nx, ny;
+    if (axisCommand(mapX, intent.target.x, &nx) && axisCommand(mapY, intent.target.y, &ny))
+        moveIntent(StepTarget, nx, ny);
+    else
+        endIntent(false);
+}
+
+static int32_t nudged(int32_t n, int32_t by) { return n < 32768 ? n + by : n - by; }
+
+// Wait for the cursor on the existing tracking tick, up to the failure bound.
+static void confirmMove(void) {
+    if (!intent.request || !intent.checking)
+        return;
+    CGPoint actual;
+    if (!cursorAt(&actual)) {
+        endIntent(false);
+        return;
+    }
+    bool arrived = intent.step == StepTarget ? near(actual, intent.target)
+                                             : hypot(actual.x - intent.before.x,
+                                                     actual.y - intent.before.y) > 1;
+    if (!arrived && monotonicSeconds() < intent.expires)
+        return;
+    intent.checking = false;
+    intent.expires = monotonicSeconds() + 0.6;
+    if (intent.step == StepTarget) {
+        if (arrived) {
+            calibrated = true;
+            endIntent(validPromptHit(intent.target) && validPromptHit(actual));
+        } else if (calibrated && intent.corrections < 3) {
+            // Refine a measured map from the observed error.
+            intent.corrections++;
+            mapX.origin += actual.x - intent.target.x;
+            mapY.origin += actual.y - intent.target.y;
+            aimIntent();
+        } else if (!calibrated && !intent.corrections &&
+                   hypot(actual.x - intent.before.x, actual.y - intent.before.y) > 1) {
+            intent.corrections = 1;
+            intent.first = actual;
+            intent.fx = intent.nx;
+            intent.fy = intent.ny;
+            moveIntent(StepMeasure, nudged(intent.nx, 4000), nudged(intent.ny, 4000));
+        } else
+            endIntent(false);
+    } else if (!arrived) {
+        endIntent(false);
+    } else if (intent.step == StepProbe) {
+        aimIntent();
+    } else if (calibrateAxis(intent.fx, intent.first.x, intent.nx, actual.x, mapX.scale, &mapX) &&
+               calibrateAxis(intent.fy, intent.first.y, intent.ny, actual.y, mapY.scale, &mapY)) {
+        calibrated = true;
+        aimIntent();
+    } else
+        endIntent(false);
+}
+
+void dialogInput(int32_t op, int32_t g, int32_t request, int32_t x, int32_t y) {
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (!op) {
+            negotiated = true;
+            return;
+        }
+        if (!negotiated || !mode || g != generation)
+            return;
+        if (op == 1) {
+            [eligibleAgents removeObjectForKey:@(promptID)];
+            promptID = 0;
+            intent.request = 0;
+            trackWindow();
+            return;
+        }
+        if (!request || mode != 1)
+            return;
+        if (op != 2) {
+            if (request == intent.request && intent.phase == op && !intent.checking) {
+                intent.checking = true;
+                confirmMove();
+            }
+            return;
+        }
+        intent.request = request;
+        intent.corrections = 0;
+        intent.expires = monotonicSeconds() + 0.6;
+        intent.target =
+            CGPointMake(viewBounds.origin.x + x * (viewBounds.size.width - 1) / 65535.,
+                        viewBounds.origin.y + y * (viewBounds.size.height - 1) / 65535.);
+        if (!calibrated) {
+            mapX = nominalAxis(mainBounds.origin.x, mainBounds.size.width);
+            mapY = nominalAxis(mainBounds.origin.y, mainBounds.size.height);
+        }
+        CGPoint now;
+        int32_t nx, ny;
+        if (!validPromptHit(intent.target) || !cursorAt(&now) ||
+            !axisCommand(mapX, intent.target.x, &nx) || !axisCommand(mapY, intent.target.y, &ny)) {
+            endIntent(false);
+            return;
+        }
+        // Prove the channel moves the cursor when it already sits on the target.
+        if (near(now, intent.target))
+            moveIntent(StepProbe, nudged(nx, 1500), ny);
+        else
+            moveIntent(StepTarget, nx, ny);
+    });
+}
+
+static void trackAgent(NSDictionary *row, NSNumber *number, CGRect frame, int layer, bool inUse,
+                       double now) {
+    pid_t pid = [row[(__bridge id)kCGWindowOwnerPID] intValue];
+    CGWindowID wid = number.unsignedIntValue;
+    if (![visibleAgents containsObject:number] && inUse && negotiated)
+        eligibleAgents[number] = @(now);
+    NSNumber *since = eligibleAgents[number];
+    if (!negotiated || !since || (promptID && promptID != wid))
+        return;
+    if (promptID) {
+        if (promptPID != pid) {
+            [eligibleAgents removeObjectForKey:number];
+            return;
+        }
+    } else {
+        CGRect display = displayAt(frame);
+        bool shaped = !CGRectIsEmpty(display) &&
+                      promptShaped(layer, frame.size.width, frame.size.height, display.size.width,
+                                   display.size.height);
+        if (!appleAgent(pid)) {
+            [eligibleAgents removeObjectForKey:number];
+            return;
+        }
+        id value = shaped ? agentWindow(pid, wid) : nil;
+        AXUIElementRef window = (__bridge AXUIElementRef)value;
+        if (!systemPrompt(shaped, true, true, value && isDialog(window), true)) {
+            // Accessibility can lag behind the surface while a prompt opens.
+            if (now - since.doubleValue > 1.5)
+                [eligibleAgents removeObjectForKey:number];
+            return;
+        }
+        promptID = wid;
+        promptPID = pid;
+        CGRect main = CGDisplayBounds(CGMainDisplayID());
+        if (!CGRectContainsRect(main, frame)) {
+            CGPoint center = CGPointMake(CGRectGetMidX(main) - frame.size.width / 2,
+                                         CGRectGetMidY(main) - frame.size.height / 2);
+            AXValueRef position = AXValueCreate(kAXValueCGPointType, &center);
+            if (position) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute, position);
+                CFRelease(position);
+            }
+        }
+    }
+    desiredBounds = frame;
+}
+
 void focusWindow(void) {
     if (!mirror.window)
         return;
     dispatch_sync(dispatch_get_main_queue(), ^{
         if (owner.terminated || identifier(mirror.window) != mirror.selected)
             return;
+        trackWindow();
+        if (mode)
+            return;
         [owner activateWithOptions:0];
+        if (mirror.modal) {
+            // Raise the group without pulling focus away from its dialog.
+            AXUIElementPerformAction(mirror.window, kAXRaiseAction);
+            id dialog = agentWindow(owner.processIdentifier, mirror.modal);
+            if (dialog)
+                AXUIElementPerformAction((__bridge AXUIElementRef)dialog, kAXRaiseAction);
+            return;
+        }
         AXUIElementSetAttributeValue(mirror.window, kAXMainAttribute, kCFBooleanTrue);
         AXUIElementSetAttributeValue(mirror.app, kAXFocusedWindowAttribute, mirror.window);
         AXUIElementSetAttributeValue(mirror.window, kAXFocusedAttribute, kCFBooleanTrue);
@@ -261,9 +785,9 @@ void focusWindow(void) {
     });
     // AppKit completes activation asynchronously. Wait on the input queue
     // so a drop followed immediately by paste reaches the intended window.
-    for (int i = 0; i < 12 && !focused(); i++)
+    for (int i = 0; i < 12 && !activeForInput(); i++)
         [NSThread sleepForTimeInterval:0.01];
-    if (focused())
+    if (activeForInput())
         publishBlocked(0, 0, false);
     else
         reportFocusBlocked();
@@ -354,13 +878,11 @@ static CGRect popupRect(CGRect server) {
     AXUIElementRef current = hit;
     for (int depth = 0; current && depth < 8; depth++) {
         pid_t pid = 0;
-        if (AXUIElementGetPid(current, &pid) == kAXErrorSuccess &&
-            pid == owner.processIdentifier) {
+        if (AXUIElementGetPid(current, &pid) == kAXErrorSuccess && pid == owner.processIdentifier) {
             NSString *role = attribute(current, kAXRoleAttribute);
             CGRect frame;
             if (([role isEqual:@"AXMenu"] || [role isEqual:@"AXPopover"]) &&
-                elementFrame(current, &frame) &&
-                CGRectContainsRect(CGRectInset(server, -1, -1), frame))
+                elementFrame(current, &frame) && CGRectContainsRect(CGRectInset(server, -1, -1), frame))
                 best = frame;
         }
         id next = attribute(current, kAXParentAttribute);
@@ -385,8 +907,7 @@ static void fitMirror(CGSize requested) {
     CGRect current;
     if (identifier(mirror.window) != mirror.selected ||
         [attribute(mirror.window, CFSTR("AXFullScreen")) boolValue] ||
-        AXUIElementIsAttributeSettable(mirror.window, kAXSizeAttribute, &resizable) !=
-            kAXErrorSuccess ||
+        AXUIElementIsAttributeSettable(mirror.window, kAXSizeAttribute, &resizable) != kAXErrorSuccess ||
         !resizable || !windowFrame(&current))
         return;
     CGRect server;
@@ -416,7 +937,8 @@ bool resizeWindow(int w, int h) {
         return false;
     if (mirror.window)
         dispatch_async(dispatch_get_main_queue(), ^{
-            fitMirror(CGSizeMake(w / 2., h / 2.));
+            if (!isolated)
+                fitMirror(CGSizeMake(w / 2., h / 2.));
         });
     return true;
 }
@@ -439,49 +961,59 @@ bool deliverInput(CGEventRef event, uint8_t kind, bool down) {
     if (!mirror.window || owner.terminated)
         return false;
     bool release = (kind == 'K' || kind == 'B') && !down;
-    if (!release && kind == 'K') {
-        if (!acceptsKeys()) {
-            reportFocusBlocked();
-            refreshWindowsAsync();
+    @synchronized(owner) {
+        if (shared.prompt && !release)
+            return false;
+    }
+    KeyRoute route = KeyHID;
+    if (kind == 'K') {
+        static KeyRoute held[128];
+        int64_t key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+        if (key < 0 || key >= 128)
+            return false;
+        KeyRoute current = down ? currentRoute() : KeyBlocked;
+        if (down && !current) {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                trackWindow();
+            });
+            current = currentRoute();
+        }
+        route = routePress(&held[key], current, down);
+        if (!route) {
+            if (down)
+                reportFocusBlocked();
             return false;
         }
-    } else if (!release && !focused()) {
+    } else if (!release && !activeForInput()) {
         // Only an intentional press may bring the Mac window forward.
         if (kind != 'B' || !down)
             return false;
         focusWindow();
-        if (!focused()) {
-            refreshWindowsAsync();
+        if (!activeForInput())
             return false;
-        }
     }
     if ((kind == 'B' && down) || kind == 'W') {
-        AXUIElementRef element = elementAtPoint(CGEventGetLocation(event), 0);
-        bool hit = included(element) ||
-                   included((__bridge AXUIElementRef)attribute(element, kAXWindowAttribute)) ||
-                   included((__bridge AXUIElementRef)attribute(element, kAXTopLevelUIElementAttribute));
-        pid_t pid = 0;
-        if (element && AXUIElementGetPid(element, &pid) == kAXErrorSuccess &&
-            pid == owner.processIdentifier) {
-            NSString *role = attribute(element, kAXRoleAttribute);
-            if ([role isEqual:@"AXMenuItem"] || [role isEqual:@"AXMenu"])
-                hit = true;
+        CGPoint point = CGEventGetLocation(event);
+        AXUIElementRef element = elementAtPoint(point, 0);
+        bool hit = resolvesHit(element, point);
+        if (!hit && kind == 'B') {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                trackWindow();
+            });
+            hit = resolvesHit(element, point);
         }
-        if (!hit) {
+        if (!hit)
             reportHitBlocked(element);
-            if (element)
-                CFRelease(element);
-            refreshWindowsAsync();
-            return false;
-        }
         if (element)
             CFRelease(element);
+        if (!hit)
+            return false;
     }
     if (kind == 'K' || kind == 'B')
         atomic_store(down ? &lastPressNs : &lastReleaseNs, monotonicNs());
     if ((!release && (kind == 'K' || kind == 'B')) || kind == 'W')
         publishBlocked(0, 0, false);
-    if (kind == 'K')
+    if (route == KeyOwner)
         CGEventPostToPid(owner.processIdentifier, event);
     else
         CGEventPost(kCGHIDEventTap, event);
@@ -497,8 +1029,11 @@ static CGSize pixels(CGSize points) {
 // Scan on-screen windows of the owning app in front-to-back order, updating
 // visibility provenance and returning visible rows strictly above `mirror.selected`.
 static NSArray<NSDictionary *> *scanOwnerWindowsAbove(BOOL recordAppeared, double now) {
-    NSArray *allRows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSArray *allRows = onScreenRows();
+    NSMutableSet *agents = [NSMutableSet set];
+    double last = MAX(atomic_load(&lastPressNs), atomic_load(&lastReleaseNs)) * 1e-9;
+    bool inUse = visibleAgents && (recordAppeared || (last > 0 && now - last <= 5));
+    desiredBounds = CGRectZero;
     NSMutableSet<NSNumber *> *current = [NSMutableSet set];
     NSMutableArray<NSDictionary *> *above = [NSMutableArray array];
     bool seenSelected = false;
@@ -510,11 +1045,19 @@ static NSArray<NSDictionary *> *scanOwnerWindowsAbove(BOOL recordAppeared, doubl
             seenSelected = true;
             continue;
         }
-        if ([row[(__bridge id)kCGWindowOwnerPID] intValue] != owner.processIdentifier)
-            continue;
         CGRect rect;
-        if (!rowBounds(row, &rect) || [row[(__bridge id)kCGWindowAlpha] doubleValue] <= 0)
+        if (!rowBounds(row, &rect))
             continue;
+        if ([row[(__bridge id)kCGWindowAlpha] doubleValue] <= 0)
+            continue;
+        if ([row[(__bridge id)kCGWindowOwnerPID] intValue] != owner.processIdentifier) {
+            int layer = [row[(__bridge id)kCGWindowLayer] intValue];
+            if (layer > 0 && layer <= 2000) {
+                [agents addObject:number];
+                trackAgent(row, number, rect, layer, inUse, now);
+            }
+            continue;
+        }
         [current addObject:number];
         if (![seenOnScreen containsObject:number]) {
             [seenOnScreen addObject:number];
@@ -531,58 +1074,138 @@ static NSArray<NSDictionary *> *scanOwnerWindowsAbove(BOOL recordAppeared, doubl
         [appearedAt removeObjectForKey:old];
         [spawnedChildren removeObject:old];
         [unshareable removeObject:old];
+        [shownDialogs removeObject:old];
     }
-    return above;
+    visibleAgents = agents;
+    for (NSNumber *old in eligibleAgents.allKeys)
+        if (![agents containsObject:old])
+            [eligibleAgents removeObjectForKey:old];
+    if (CGRectIsEmpty(desiredBounds))
+        promptID = 0;
+    return seenSelected ? above : @[];
+}
+
+// Surfaces of this app's helper processes. They are usually not on screen.
+static NSArray *helperRows(void) {
+    NSMutableArray *rows = [NSMutableArray array];
+    NSMutableDictionary *known = [NSMutableDictionary dictionary];
+    NSArray *all = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *row in all) {
+        NSNumber *pid = row[(__bridge id)kCGWindowOwnerPID];
+        if (!pid || pid.intValue == owner.processIdentifier)
+            continue;
+        NSNumber *helper = known[pid];
+        if (!helper)
+            known[pid] = helper = @(helperOf(pid.intValue));
+        if (helper.boolValue)
+            [rows addObject:row];
+    }
+    return rows;
 }
 
 // Resolve inline attached UI (sheets, dialogs, popups) while spawning separate
 // viewer windows for floating panels (layer 3..100) and remote-triggered child
 // windows (layer 0) via the pure `classifyCompanion` policy.
-static NSDictionary<NSNumber *, NSValue *> *companions(CGRect parent) {
+static NSDictionary<NSNumber *, NSValue *> *companionsAbove(CGRect parent) {
     if (!mirror.window || owner.terminated) {
         mirror.wasFocused = false;
         mirror.modal = 0;
         return @{};
     }
     double now = monotonicSeconds();
-    NSArray<NSDictionary *> *above = scanOwnerWindowsAbove(owner.active, now);
-    if (!owner.active) {
-        mirror.wasFocused = false;
+    bool active = owner.active;
+    NSArray<NSDictionary *> *above = scanOwnerWindowsAbove(active, now);
+    wanted = promptID;
+    if (!above.count) {
+        @synchronized(owner) {
+            members = nil;
+            aliases = nil;
+        }
         mirror.modal = 0;
+        mirror.wasFocused =
+            active && identifier((__bridge AXUIElementRef)attribute(
+                          mirror.app, kAXFocusedWindowAttribute)) == mirror.selected;
         return @{};
     }
-    AXUIElementRef key = (__bridge AXUIElementRef)attribute(mirror.app, kAXFocusedWindowAttribute);
+    id focusedValue = attribute(mirror.app, kAXFocusedWindowAttribute);
+    AXUIElementRef key = (__bridge AXUIElementRef)focusedValue;
     CGWindowID focusedWid = identifier(key);
-    if (focusedWid == mirror.selected) {
-        mirror.modal = 0;
-    } else if (focusedWid && mirror.wasFocused &&
-               ([attribute(key, kAXModalAttribute) boolValue] ||
-                [attribute(key, kAXRoleAttribute) isEqual:@"AXSheet"] ||
-                [attribute(key, kAXSubroleAttribute) isEqual:@"AXDialog"])) {
-        mirror.modal = focusedWid;
-    }
-
+    bool dialog = focusedWid && focusedWid != mirror.selected && isDialog(key);
+    NSDictionary *parents = windowParents([above valueForKey:(__bridge NSString *)kCGWindowNumber]);
+    NSArray *helpers = helperRows();
+    NSMutableSet *children = [NSMutableSet set];
+    NSMutableDictionary *links = [NSMutableDictionary dictionary];
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    CGWindowID modal = 0;
     double lastPress = (double)atomic_load(&lastPressNs) * 1e-9;
     double lastRelease = (double)atomic_load(&lastReleaseNs) * 1e-9;
-    NSMutableDictionary *result = [NSMutableDictionary dictionary];
     for (NSDictionary *row in above) {
         NSNumber *number = row[(__bridge id)kCGWindowNumber];
+        CGWindowID wid = number.unsignedIntValue;
         CGRect rect;
         if (!rowBounds(row, &rect))
             continue;
         int layer = [row[(__bridge id)kCGWindowLayer] intValue];
+        NSDictionary *remote = nil;
+        for (NSDictionary *helper in helpers) {
+            CGRect r;
+            if (rowBounds(helper, &r) && CGRectEqualToRect(r, rect)) {
+                remote = helper;
+                break;
+            }
+        }
+        NSNumber *other = remote[(__bridge id)kCGWindowNumber];
+        bool hasFocus = wid == focusedWid || (other && other.unsignedIntValue == focusedWid);
+        bool wasShown = [shownDialogs containsObject:number];
+        bool attached = attachedTo(wid, mirror.selected, lookupParent, (__bridge void *)parents);
+        if (!attached && hasFocus && dialog)
+            attached = identifier((__bridge AXUIElementRef)attribute(key, kAXParentAttribute)) ==
+                       mirror.selected;
+        bool admitted = wasShown || dialogMember(attached, dialog || remote, hasFocus,
+                                                 mirror.wasFocused && active);
+        bool showDialog = !companionIsPopupLayer(layer) &&
+                          shownDialog(admitted, remote != nil, hasFocus && (dialog || remote),
+                                      wasShown, dialogSized(rect.size.width, rect.size.height));
+        if (admitted)
+            [children addObject:number];
+        if (admitted && remote) {
+            NSDictionary *link = @{
+                @"id" : other,
+                @"host" : number,
+                @"pid" : remote[(__bridge id)kCGWindowOwnerPID],
+                @"shown" : @(showDialog),
+                @"attached" : @(attached)
+            };
+            links[other] = links[number] = link;
+        }
+        if (showDialog) {
+            [shownDialogs addObject:number];
+            if (!modal)
+                modal = wid;
+            if (!wanted && ![unshareable containsObject:number] &&
+                !CGRectIntersectsRect(displayAt(parent), rect)) {
+                wanted = wid;
+                desiredBounds = rect;
+            }
+        }
+        if (!active && !showDialog)
+            continue;
         CGRect chosen = companionIsPopupLayer(layer) ? popupRect(rect) : rect;
         CompanionCandidate candidate = {
-            .wid = number.unsignedIntValue,
+            .wid = wid,
             .layer = layer,
             .rect = chosen,
-            .alreadySpawned = [spawnedChildren containsObject:number],
+            .alreadySpawned = admitted || [spawnedChildren containsObject:number],
             .unshareable = [unshareable containsObject:number],
             .appearedAt = [appearedAt[number] doubleValue],
         };
-        CompanionAction decision = classifyCompanion(
-            candidate, parent, mirror.selected, mirror.layer, focusedWid, mirror.modal,
-            mirror.wasFocused, lastPress, lastRelease, now);
+        CGWindowID groupFocus = other && hasFocus ? wid : focusedWid;
+        CompanionAction decision =
+            classifyCompanion(candidate, parent, mirror.selected, mirror.layer, groupFocus,
+                              modal ?: mirror.modal, mirror.wasFocused, lastPress, lastRelease, now);
+        if (showDialog && !candidate.unshareable)
+            decision = CompanionComposite;
         switch (decision) {
         case CompanionIgnore:
             break;
@@ -591,15 +1214,52 @@ static NSDictionary<NSNumber *, NSValue *> *companions(CGRect parent) {
             break;
         case CompanionSpawnFloat:
         case CompanionSpawnTile:
-            [spawnedChildren addObject:number];
+            [spawnedChildren addObject:@(wid)];
             spawnChildWindow(candidate.wid, decision == CompanionSpawnFloat,
                              row[(__bridge id)kCGWindowName]);
             break;
         }
     }
-    mirror.wasFocused = (focusedWid == mirror.selected) ||
-                        (mirror.modal != 0 && focusedWid == mirror.modal);
-    return mirror.wasFocused ? result : @{};
+    @synchronized(owner) {
+        members = [children copy];
+        aliases = [links copy];
+    }
+    mirror.modal = modal;
+    mirror.wasFocused = (focusedWid == mirror.selected && active) || modal != 0;
+    return result;
+}
+
+// The mirrored window can itself be a helper-hosted panel, such as Open.
+static NSDictionary<NSNumber *, NSValue *> *companions(CGRect parent) {
+    NSDictionary *result = companionsAbove(parent);
+    if (!mirror.window || owner.terminated)
+        return result;
+    static bool rootIsDialog, checked;
+    if (!checked) {
+        rootIsDialog = isDialog(mirror.window);
+        checked = true;
+    }
+    if (!rootIsDialog)
+        return result;
+    for (NSDictionary *helper in helperRows()) {
+        CGRect r;
+        if (!rowBounds(helper, &r) || !CGRectEqualToRect(r, parent))
+            continue;
+        NSDictionary *link = @{
+            @"id" : helper[(__bridge id)kCGWindowNumber],
+            @"host" : @(mirror.selected),
+            @"pid" : helper[(__bridge id)kCGWindowOwnerPID],
+            @"shown" : @YES,
+            @"attached" : @NO
+        };
+        @synchronized(owner) {
+            NSMutableDictionary *links = aliases ? [aliases mutableCopy] : [NSMutableDictionary dictionary];
+            links[link[@"id"]] = links[link[@"host"]] = link;
+            aliases = [links copy];
+        }
+        break;
+    }
+    return result;
 }
 
 static void setGeometry(CGRect rect, SCContentFilter *filter) {
@@ -611,8 +1271,7 @@ static void setGeometry(CGRect rect, SCContentFilter *filter) {
     }
     CGRect crop = CGRectIsEmpty(mirror.groupDisplay)
                       ? CGRectZero
-                      : CGRectOffset(rect, -mirror.groupDisplay.origin.x,
-                                     -mirror.groupDisplay.origin.y);
+                      : CGRectOffset(rect, -mirror.groupDisplay.origin.x, -mirror.groupDisplay.origin.y);
     updateGroup(filter, crop);
     if (!CGSizeEqualToSize(prior, rect.size)) {
         CGSize size = pixels(rect.size);
@@ -620,12 +1279,51 @@ static void setGeometry(CGRect rect, SCContentFilter *filter) {
     }
 }
 
+// Show a lone dialog inside a region the size of the mirror, so the viewer
+// keeps its size and its banner does not cover the dialog.
+static CGRect isolatedView(CGRect frame, CGSize size, CGRect display) {
+    CGFloat w = MIN(display.size.width, MAX(size.width, MAX(frame.size.width, 460)));
+    CGFloat h = MIN(display.size.height, MAX(size.height, frame.size.height + 200));
+    CGFloat x = MAX(CGRectGetMinX(display), MIN(CGRectGetMidX(frame) - w / 2, CGRectGetMaxX(display) - w));
+    CGFloat y = MAX(CGRectGetMinY(display), MIN(CGRectGetMidY(frame) - h / 2, CGRectGetMaxY(display) - h));
+    return CGRectIntegral(CGRectMake(x, y, w, h));
+}
+
+static void applyIsolated(CGRect frame, CGRect view, SCContentFilter *filter) {
+    @synchronized(owner) {
+        secondary = [NSSet set];
+    }
+    setGeometry(view, filter);
+    if (promptID) {
+        CGRect main = CGDisplayBounds(CGMainDisplayID());
+        showPrompt(CGRectContainsRect(main, frame) && main.size.width > 24 && main.size.height > 1 ? 1
+                                                                                                   : 2,
+                   frame, view);
+    } else if (mode)
+        showPrompt(0, CGRectZero, CGRectZero);
+}
+
 static void trackGroup(CGRect parent) {
+    static CGSize mirrorSize;
     NSDictionary *extras = companions(parent);
     NSSet *ids = [NSSet setWithArray:extras.allKeys];
     if (mirror.resolving)
         return;
-    if ([ids isEqualToSet:secondary]) {
+    CGWindowID target = wanted;
+    pid_t pid = promptID ? promptPID : owner.processIdentifier;
+    if (!isolated && !mode)
+        mirrorSize = shared.bounds.size;
+    if (target && target == isolated) {
+        CGRect display = mirror.groupDisplay;
+        if (CGRectIsEmpty(display) || CGRectContainsRect(display, desiredBounds)) {
+            applyIsolated(desiredBounds,
+                          CGRectIsEmpty(display) ? desiredBounds
+                                                 : isolatedView(desiredBounds, mirrorSize, display),
+                          nil);
+            return;
+        }
+    }
+    if (!target && !isolated && !mode && [ids isEqualToSet:secondary]) {
         CGRect rect = parent;
         for (NSValue *value in extras.allValues)
             rect = CGRectUnion(rect, value.rectValue);
@@ -634,6 +1332,8 @@ static void trackGroup(CGRect parent) {
         setGeometry(rect, nil);
         return;
     }
+    if (target && !isolated && mode == 2)
+        return;
     mirror.resolving = true;
     [SCShareableContent
         getShareableContentExcludingDesktopWindows:YES
@@ -641,7 +1341,41 @@ static void trackGroup(CGRect parent) {
                                  completionHandler:^(SCShareableContent *content, NSError *error) {
                                      dispatch_async(dispatch_get_main_queue(), ^{
                                          mirror.resolving = false;
-                                         if (error || owner.terminated)
+                                         if (owner.terminated || target != wanted)
+                                             return;
+                                         if (target) {
+                                             for (SCWindow *w in content.windows) {
+                                                 if (w.windowID != target ||
+                                                     w.owningApplication.processID != pid)
+                                                     continue;
+                                                 isolated = target;
+                                                 for (SCDisplay *d in content.displays) {
+                                                     if (!CGRectContainsRect(d.frame, w.frame))
+                                                         continue;
+                                                     SCContentFilter *only = [[SCContentFilter alloc]
+                                                            initWithDisplay:d
+                                                           includingWindows:@[ w ]];
+                                                     only.includeMenuBar = NO;
+                                                     mirror.groupDisplay = d.frame;
+                                                     applyIsolated(w.frame,
+                                                                   isolatedView(w.frame, mirrorSize,
+                                                                                d.frame),
+                                                                   only);
+                                                     return;
+                                                 }
+                                                 mirror.groupDisplay = CGRectZero;
+                                                 applyIsolated(w.frame, w.frame,
+                                                               [[SCContentFilter alloc]
+                                                                   initWithDesktopIndependentWindow:w]);
+                                                 return;
+                                             }
+                                             if (promptID)
+                                                 showPrompt(2, desiredBounds, desiredBounds);
+                                             else
+                                                 [unshareable addObject:@(target)];
+                                             return;
+                                         }
+                                         if (error)
                                              return;
                                          SCWindow *base = nil;
                                          NSMutableArray *windows = [NSMutableArray array];
@@ -663,7 +1397,7 @@ static void trackGroup(CGRect parent) {
                                              NSMutableSet *missing = [ids mutableCopy];
                                              [missing minusSet:foundIds];
                                              [unshareable unionSet:missing];
-                                             if ([foundIds isEqualToSet:secondary])
+                                             if (!isolated && [foundIds isEqualToSet:secondary])
                                                  return;
                                          }
                                          CGRect rect = base.frame;
@@ -675,8 +1409,8 @@ static void trackGroup(CGRect parent) {
                                          } else {
                                              for (SCWindow *w in windows) {
                                                  NSValue *tight = extras[@(w.windowID)];
-                                                 rect = CGRectUnion(
-                                                     rect, tight ? tight.rectValue : w.frame);
+                                                 rect = CGRectUnion(rect,
+                                                                    tight ? tight.rectValue : w.frame);
                                              }
                                              [windows addObject:base];
                                              SCDisplay *bestDisplay = nil;
@@ -688,10 +1422,10 @@ static void trackGroup(CGRect parent) {
                                                  }
                                                  CGRect overlap =
                                                      CGRectIntersection(display.frame, base.frame);
-                                                 CGFloat area = CGRectIsEmpty(overlap)
-                                                                    ? 0
-                                                                    : overlap.size.width *
-                                                                          overlap.size.height;
+                                                 CGFloat area =
+                                                     CGRectIsEmpty(overlap)
+                                                         ? 0
+                                                         : overlap.size.width * overlap.size.height;
                                                  if (area > bestOverlap) {
                                                      bestOverlap = area;
                                                      bestDisplay = display;
@@ -700,9 +1434,9 @@ static void trackGroup(CGRect parent) {
                                              if (bestDisplay) {
                                                  mirror.groupDisplay = bestDisplay.frame;
                                                  rect = groupCaptureRect(rect, mirror.groupDisplay);
-                                                 filter = [[SCContentFilter alloc]
-                                                      initWithDisplay:bestDisplay
-                                                     includingWindows:windows];
+                                                 filter =
+                                                     [[SCContentFilter alloc] initWithDisplay:bestDisplay
+                                                                             includingWindows:windows];
                                                  filter.includeMenuBar = NO;
                                              }
                                          }
@@ -711,7 +1445,10 @@ static void trackGroup(CGRect parent) {
                                          @synchronized(owner) {
                                              secondary = [foundIds copy];
                                          }
+                                         isolated = 0;
                                          setGeometry(rect, filter);
+                                         if (mode)
+                                             showPrompt(0, CGRectZero, CGRectZero);
                                      });
                                  }];
 }
@@ -725,6 +1462,7 @@ void trackWindow(void) {
     if (CGRectIsEmpty(rect))
         return;
     trackGroup(rect);
+    confirmMove();
     SharedState snap;
     bool candJoined = false;
     @synchronized(owner) {
@@ -732,9 +1470,8 @@ void trackWindow(void) {
         candJoined = snap.blockedState == 1 && snap.blockedCandidate != 0 &&
                      [secondary containsObject:@(snap.blockedCandidate)];
     }
-    if (snap.blockedState != 0 &&
-        (candJoined || (!snap.blockedByHitTest && focused()) ||
-         (snap.blockedByHitTest && monotonicSeconds() >= snap.blockedUntil))) {
+    if (snap.blockedState != 0 && (candJoined || (!snap.blockedByHitTest && activeForInput()) ||
+                                   (snap.blockedByHitTest && monotonicSeconds() >= snap.blockedUntil))) {
         publishBlocked(0, 0, false);
     }
 }
@@ -793,6 +1530,8 @@ void startWindow(SCWindow *target, int rate, bool allowed) {
     appearedAt = [NSMutableDictionary dictionary];
     spawnedChildren = [NSMutableSet set];
     unshareable = [NSMutableSet set];
+    eligibleAgents = [NSMutableDictionary dictionary];
+    shownDialogs = [NSMutableSet set];
     scanOwnerWindowsAbove(NO, monotonicSeconds());
     if (allowed) {
         attachInput();
@@ -801,6 +1540,8 @@ void startWindow(SCWindow *target, int rate, bool allowed) {
     CGSize size = pixels(shared.bounds.size);
     bool control = mirror.window != NULL;
     sendGreeting(size.width, size.height, control, shared.bounds.size);
+    if (control)
+        frostlightRecord(RECORD_CAPABILITY, (const uint8_t *)"dlg2", 4);
     startWindowVideo(target, size.width, size.height, rate, !control);
     if (control)
         watchCursor(NO, UINT32_MAX);

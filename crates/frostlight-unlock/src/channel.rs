@@ -393,6 +393,15 @@ pub fn start<R: Read, W: Write>(
     wrap_key: Zeroizing<[u8; 16]>,
     display_size: (u32, u32),
 ) -> Result<(Tx, Rx)> {
+    negotiate(reader, writer, wrap_key, Some(display_size)).map(|(tx, rx, _)| (tx, rx))
+}
+
+pub fn negotiate<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    wrap_key: Zeroizing<[u8; 16]>,
+    display: Option<(u32, u32)>,
+) -> Result<(Tx, Rx, (u32, u32))> {
     // 3.1 ClientInit & ServerInit
     writer.write_all(&[0xc1])?;
     writer.flush()?;
@@ -413,10 +422,15 @@ pub fn start<R: Read, W: Write>(
 
     // 3.2 Client info, virtual display request (0x1d), SetEncodings
     let info = client_info_msg();
-    let vdisplay = virtual_display_msg(display_size);
+    let dimensions = (
+        u16::from_be_bytes([init_hdr[0], init_hdr[1]]) as u32,
+        u16::from_be_bytes([init_hdr[2], init_hdr[3]]) as u32,
+    );
     let encodings = set_encodings_msg();
     writer.write_all(&info)?;
-    writer.write_all(&vdisplay)?;
+    if let Some(size) = display {
+        writer.write_all(&virtual_display_msg(size))?;
+    }
     writer.write_all(&encodings)?;
     writer.flush()?;
 
@@ -438,7 +452,7 @@ pub fn start<R: Read, W: Write>(
     // Two initial encrypted control records (no video/audio media offer).
     tx.send(writer, &encodings)?;
     tx.send(writer, &[3, 0, 0, 0, 0, 0, 255, 255, 255, 255])?;
-    Ok((tx, rx))
+    Ok((tx, rx, dimensions))
 }
 
 #[cfg(test)]
@@ -625,6 +639,11 @@ mod tests {
 
     #[test]
     fn full_loopback_rfb_auth_and_encrypted_control_channel() -> Result<()> {
+        loopback(true)?;
+        loopback(false)
+    }
+
+    fn loopback(virtual_display: bool) -> Result<()> {
         let priv_key = RsaPrivateKey::new(&mut OsRng, 2048)?;
         let spki = priv_key.to_public_key().to_public_key_der()?;
         let user = "alice";
@@ -738,7 +757,8 @@ mod tests {
             let mut ci = [0u8; 1];
             s.read_exact(&mut ci)?;
             assert_eq!(ci[0], 0xc1);
-            s.write_all(&[0u8; 20])?;
+            s.write_all(&[5, 160, 3, 132])?;
+            s.write_all(&[0; 16])?;
             s.write_all(&4u32.to_be_bytes())?;
             s.write_all(b"Mac!")?;
             s.flush()?;
@@ -748,9 +768,12 @@ mod tests {
             let mut vd = [0u8; 308];
             let mut enc = [0u8; 56];
             s.read_exact(&mut info)?;
-            s.read_exact(&mut vd)?;
+            if virtual_display {
+                s.read_exact(&mut vd)?;
+                assert_eq!(&vd[168..172], &3840u32.to_be_bytes());
+            }
             s.read_exact(&mut enc)?;
-            assert_eq!(&vd[168..172], &3840u32.to_be_bytes());
+            assert_eq!(enc, set_encodings_msg());
 
             // Send type 20 (7 skipped bytes), then FramebufferUpdate with 1010 + 1103 wrapped key.
             s.write_all(&[20, 1, 2, 3, 4, 5, 6, 7])?;
@@ -791,6 +814,9 @@ mod tests {
             // Send one encrypted server keepalive record to verify client RX.
             let mut srv_tx = Tx::new(&ctrl_key, &ctrl_iv);
             srv_tx.send(&mut s, b"server-ok")?;
+            if !virtual_display {
+                return Ok(vec![]);
+            }
 
             // Receive Shift pulse (2 events) + password burst.
             let mut keys = Vec::new();
@@ -811,9 +837,19 @@ mod tests {
         let mut cli_w = cli_r.try_clone()?;
         auth::hello(&mut cli_r, &mut cli_w)?;
         let wrap_key = auth::login(&mut cli_r, &mut cli_w, user, password)?;
-        let (mut tx, mut rx) = start(&mut cli_r, &mut cli_w, wrap_key, DEFAULT_DISPLAY_SIZE)?;
+        let (mut tx, mut rx, dimensions) = negotiate(
+            &mut cli_r,
+            &mut cli_w,
+            wrap_key,
+            virtual_display.then_some(DEFAULT_DISPLAY_SIZE),
+        )?;
+        assert_eq!(dimensions, (1440, 900));
 
         assert_eq!(rx.receive(&mut cli_r)?, b"server-ok");
+        if !virtual_display {
+            assert!(server.join().unwrap()?.is_empty());
+            return Ok(());
+        }
         tx.shift_pulse(&mut cli_w)?;
         tx.unlock(&mut cli_w, password)?;
 

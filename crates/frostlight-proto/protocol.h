@@ -19,6 +19,9 @@ enum {
     RECORD_CURSOR = FROST_TAG('C', 'U', 'R', '2'),
     RECORD_END = FROST_TAG('E', 'N', 'D', '2'),
     RECORD_NAK = FROST_TAG('N', 'A', 'K', '2'),
+    RECORD_CAPABILITY = FROST_TAG('c', 'a', 'p', '2'),
+    RECORD_DIALOG = FROST_TAG('d', 'l', 'g', '2'),
+    RECORD_POINTER = FROST_TAG('p', 't', 'r', '2'),
     RECORD_BLOCKED = FROST_TAG('b', 'l', 'k', '2'),
     RECORD_CHILD_WINDOW = FROST_TAG('w', 'i', 'n', '2'),
 };
