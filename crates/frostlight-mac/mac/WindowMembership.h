@@ -20,10 +20,36 @@ static inline bool attachedTo(uint32_t window, uint32_t root, ParentLookup paren
     return false;
 }
 
-// Attached descendants always belong. A detached dialog belongs when it took
-// focus from this mirror, or was already admitted by it.
-static inline bool dialogMember(bool attached, bool dialog, bool focused, bool previouslyFocused) {
-    return attached || (dialog && focused && previouslyFocused);
+// Separate viewers for detached windows the app opens during a session.
+typedef enum { SpawnNone, SpawnTile, SpawnFloat } SpawnKind;
+typedef enum { LayerNormal, LayerFloating, LayerOther } LayerClass;
+
+typedef struct {
+    bool mirrorNormal; // this mirror shows a normal window
+    bool preexisting;  // on screen when the session started
+    bool handled;      // already decided in this session
+    bool attached;     // belongs to another window's group
+    bool exposed;      // Accessibility lists it as a top-level window
+    LayerClass layer;
+} SpawnCandidate;
+
+// Whether a window may still be spawned, before asking Accessibility.
+static inline bool spawnPending(SpawnCandidate c) {
+    return c.mirrorNormal && !c.preexisting && !c.handled && !c.attached && c.layer != LayerOther;
+}
+
+// Neither position, stacking, focus nor the input that opened it matters.
+static inline SpawnKind spawnKind(SpawnCandidate c) {
+    if (!spawnPending(c) || !c.exposed)
+        return SpawnNone;
+    return c.layer == LayerFloating ? SpawnFloat : SpawnTile;
+}
+
+typedef enum { ClaimRetry, ClaimLost, ClaimWon } ClaimResult;
+
+// One name per window, held by whichever host spawned or mirrors it.
+static inline ClaimResult claimResult(bool acquired, bool taken) {
+    return acquired ? ClaimWon : taken ? ClaimLost : ClaimRetry;
 }
 
 // Where WindowServer delivers a pointer event at one screen point. 'hops' are

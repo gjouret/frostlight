@@ -53,8 +53,9 @@ Some Mac apps open detached secondary windows (for example, Quick Look
 attachment previews in Messages or floating picture-in-picture windows).
 Frostlight tracks newly opened windows from the same process:
 
-- Detached floating or preview windows can automatically spawn a companion
-  mirror on Linux so they don't disappear behind the main window.
+- Every detached window the app opens during a session, such as a new
+  document, a dialog or a floating preview, spawns one companion mirror on
+  Linux. Where it opens and what input opened it don't matter.
 - If another Mac window steals keyboard or pointer focus from an isolated
   window mirror, the viewer displays a local recovery banner (**Focus on Mac**,
   **Include window**, or **Dismiss**) instead of silently dropping input.
@@ -139,9 +140,9 @@ the Screen Sharing control channel:
 
 ### Dialogs in app streams
 
-An app stream treats sheets and other attached windows, modal dialogs that took
-focus from the streamed window, and content that helper processes draw inside
-those windows (such as Save and Open) as part of the stream. Windows of
+An app stream treats sheets and other attached windows, and content that
+helper processes draw inside those windows (such as Save and Open), as part of
+the stream. Windows of
 unrelated apps stay blocked.
 
 Clicks are checked against WindowServer's own hit test. When the focused

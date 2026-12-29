@@ -61,5 +61,13 @@ int main(void) {
         for (id reply in bad)
             assert(!parseRouteChain(reply, ownerOf, &chain) && !chainValid(&chain));
         assert(!parseRouteChain(nil, ownerOf, &chain));
+
+        // Two hosts see one new window: only the first spawns it.
+        mach_port_t a, b;
+        assert(claimWindow(getpid(), wid, &a) == ClaimWon);
+        assert(claimWindow(getpid(), wid, &b) == ClaimLost);
+        releaseWindow(a);
+        assert(claimWindow(getpid(), wid, &b) == ClaimWon);
+        releaseWindow(b);
     }
 }

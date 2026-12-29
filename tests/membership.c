@@ -158,17 +158,44 @@ static void testKeys(void) {
     assert(routePress(&held, KeyOwner, false) == KeyBlocked);
 }
 
+static void testSpawn(void) {
+    // The streamed window sits on its own display and the new document opens
+    // on another one. The policy has no input for either, nor for time.
+    Surface root = {11995, 24131, 1460, 50, 1419, 851};
+    Surface doc = {15220, 24131, 463, 73, 586, 488};
+    assert(doc.x + doc.w < root.x && doc.pid == root.pid);
+
+    SpawnCandidate c = {.mirrorNormal = true, .exposed = true, .layer = LayerNormal};
+    assert(spawnPending(c) && spawnKind(c) == SpawnTile);
+    SpawnCandidate f = c;
+    f.layer = LayerFloating;
+    assert(spawnKind(f) == SpawnFloat);
+
+    SpawnCandidate n = c;
+    n.exposed = false; // not yet listed: stays pending
+    assert(spawnPending(n) && spawnKind(n) == SpawnNone);
+    SpawnCandidate no[5] = {c, c, c, c, c};
+    no[0].mirrorNormal = false;
+    no[1].preexisting = true;
+    no[2].handled = true;
+    no[3].attached = true;
+    no[4].layer = LayerOther;
+    for (int i = 0; i < 5; ++i)
+        assert(!spawnPending(no[i]) && spawnKind(no[i]) == SpawnNone);
+
+    assert(claimResult(true, false) == ClaimWon);
+    assert(claimResult(false, true) == ClaimLost);
+    assert(claimResult(false, false) == ClaimRetry);
+}
+
 int main(void) {
+    testSpawn();
     testLinks();
     testKeys();
     uint32_t parents[] = {0, 0, 1, 2, 5, 4};
     assert(attachedTo(3, 1, lookup, parents));
     assert(!attachedTo(4, 1, lookup, parents));
     assert(!attachedTo(2, 3, lookup, parents));
-    assert(dialogMember(true, false, false, false));
-    assert(dialogMember(false, true, true, true));
-    assert(!dialogMember(false, false, true, true));
-    assert(!dialogMember(false, true, true, false));
     // Two children may share one service; only the focused one is shown.
     assert(shownDialog(true, true, false));
     assert(!shownDialog(true, false, false));

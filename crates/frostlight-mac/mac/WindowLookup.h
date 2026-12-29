@@ -5,6 +5,9 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
+#include <servers/bootstrap.h>
+#include <stdio.h>
 #include <stdint.h>
 
 // Describe one window whether or not it is on screen. Focus can be reported
@@ -92,4 +95,19 @@ static inline bool routeChainAt(CGPoint point, RouteChain *out) {
             return api->connectionPID(connection, &pid) == 0 ? pid : 0;
         },
         out);
+}
+
+// Arbitration between host processes that mirror windows of one app. Each
+// window has one launchd name, held until its holder exits. Nothing is
+// written to disk.
+static inline ClaimResult claimWindow(pid_t pid, CGWindowID wid, mach_port_t *port) {
+    char name[96];
+    snprintf(name, sizeof name, "com.bgub.beam.window.%d.%u", (int)pid, (unsigned)wid);
+    *port = MACH_PORT_NULL;
+    kern_return_t err = bootstrap_check_in(bootstrap_port, name, port);
+    return claimResult(err == KERN_SUCCESS, err == BOOTSTRAP_SERVICE_ACTIVE);
+}
+
+static inline void releaseWindow(mach_port_t port) {
+    mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
 }
