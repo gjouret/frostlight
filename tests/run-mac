@@ -23,6 +23,7 @@ run display   -Wall -Wextra -Werror tests/display.c
 run lookup    -fobjc-arc -Wall -Wextra -Werror tests/lookup.m -framework Cocoa
 run member    -Wall -Wextra -Werror tests/membership.c
 run window    -Wall -Wextra -Werror tests/window.c -framework CoreGraphics
+run stage     -Wall -Wextra -Werror tests/stage.c
 run setup     -fobjc-arc -Wall tests/setup.m -framework Cocoa -framework SystemConfiguration
 run clipboard -fobjc-arc -Wall tests/clipboard.m -framework Cocoa
 run unlock    -fobjc-arc -Wall -Wextra -Werror tests/unlock.m -framework Cocoa -framework SystemConfiguration -framework IOKit

@@ -1,5 +1,6 @@
 #import "Host.h"
 #import "WindowGeometry.h"
+#import "WindowStage.h"
 #import "WindowLookup.h"
 #import "WindowMembership.h"
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -981,42 +982,176 @@ static CGRect popupRect(CGRect server) {
     return popupBounds(server, best);
 }
 
-static void setWindowValue(CFStringRef key, AXValueType type, const void *data) {
+static AXError setWindowValue(CFStringRef key, AXValueType type, const void *data) {
     AXValueRef value = AXValueCreate(type, data);
-    if (value) {
-        AXUIElementSetAttributeValue(mirror.window, key, value);
-        CFRelease(value);
-    }
+    if (!value)
+        return kAXErrorCannotComplete;
+    AXError result = AXUIElementSetAttributeValue(mirror.window, key, value);
+    CFRelease(value);
+    return result;
 }
 
-static void fitMirror(CGSize requested) {
+static bool transientAXError(AXError error) {
+    return error == kAXErrorCannotComplete || error == kAXErrorFailure ||
+           error == kAXErrorInvalidUIElement;
+}
+
+static bool fitMirrorOn(CGSize requested, CGDirectDisplayID target) {
     Boolean resizable = false;
     CGRect current;
-    if (identifier(mirror.window) != mirror.selected ||
-        [attribute(mirror.window, CFSTR("AXFullScreen")) boolValue] ||
-        AXUIElementIsAttributeSettable(mirror.window, kAXSizeAttribute, &resizable) != kAXErrorSuccess ||
-        !resizable || !windowFrame(&current))
-        return;
+    if (identifier(mirror.window) != mirror.selected)
+        return false;
+    if ([attribute(mirror.window, CFSTR("AXFullScreen")) boolValue])
+        return true;
+    if (AXUIElementIsAttributeSettable(mirror.window, kAXSizeAttribute, &resizable) != kAXErrorSuccess)
+        return false;
+    if (!resizable)
+        return true;
+    if (!windowFrame(&current))
+        return false;
     CGRect server;
     if (!serverFrame(&server) || CGRectIsEmpty(server))
-        return;
-    CGRect area = accessibilityArea(windowArea(server), server, current);
+        return false;
+    CGRect displayArea;
+    if (target) {
+        if (!windowStageAlive(target))
+            return false;
+        CGRect bounds = CGDisplayBounds(target);
+        NSScreen *screen = screenForDisplay(target);
+        displayArea = screen ? windowWorkArea(bounds, screen.frame, screen.visibleFrame)
+                             : CGRectMake(bounds.origin.x, bounds.origin.y + 30., bounds.size.width,
+                                          MAX(1., bounds.size.height - 30.));
+    } else {
+        displayArea = windowArea(server);
+    }
+    CGRect area = accessibilityArea(displayArea, server, current);
     if (CGRectIsEmpty(area))
-        return;
+        return false;
     CGSize wanted = fitWindow(requested, area);
     CGSize size = wanted;
     for (int pass = 0; pass < 2; pass++) {
         // macOS can limit growth to the space below and right of the origin.
         CGPoint origin = windowOrigin(current.origin, size, area);
-        if (!CGPointEqualToPoint(origin, current.origin))
-            setWindowValue(kAXPositionAttribute, kAXValueCGPointType, &origin);
+        if (!CGPointEqualToPoint(origin, current.origin) &&
+            transientAXError(setWindowValue(kAXPositionAttribute, kAXValueCGPointType, &origin)))
+            return false;
         if (CGSizeEqualToSize(current.size, size))
-            return;
-        setWindowValue(kAXSizeAttribute, kAXValueCGSizeType, &size);
+            return true;
+        if (transientAXError(setWindowValue(kAXSizeAttribute, kAXValueCGSizeType, &size)))
+            return false;
         if (!windowFrame(&current))
-            return;
+            return false;
         size = constrainedWindow(wanted, current.size, area);
     }
+    return true;
+}
+
+static bool fitMirror(CGSize requested) { return fitMirrorOn(requested, kCGNullDirectDisplay); }
+
+static WindowStage windowStage;
+static bool windowStageStarting;
+static bool stageCaptureRefresh;
+static unsigned stageCaptureGeneration;
+
+static bool stageAliveOp(void *context __unused, uint32_t display) {
+    return windowStageAlive(display);
+}
+
+static uint32_t stageAcquireOp(void *context __unused) { return acquireWindowStage(); }
+
+static bool stageReadyOp(void *context __unused, uint32_t display) {
+    return windowStageAlive(display) && CGDisplayIsActive(display) &&
+           !CGRectIsEmpty(CGDisplayBounds(display));
+}
+
+static bool stageBlockedOp(void *context __unused) {
+    if (identifier(mirror.window) != mirror.selected || isolated)
+        return true;
+    return [attribute(mirror.window, CFSTR("AXFullScreen")) boolValue] ||
+           [attribute(mirror.window, kAXMinimizedAttribute) boolValue];
+}
+
+static StageRect stageRect(CGRect r) {
+    return (StageRect){r.origin.x, r.origin.y, r.size.width, r.size.height};
+}
+
+static bool stageContainsOp(void *context __unused, uint32_t display) {
+    CGRect server;
+    if (!windowStageAlive(display) || !serverFrame(&server) || CGRectIsEmpty(server))
+        return false;
+    return windowAnchoredOnStage(stageRect(server), stageRect(CGDisplayBounds(display)));
+}
+
+static void stageMoveOp(void *context __unused, uint32_t display) {
+    CGRect current, server;
+    if (!windowFrame(&current) || !serverFrame(&server) || CGRectIsEmpty(server))
+        return;
+    CGRect bounds = CGDisplayBounds(display);
+    NSScreen *stageScreen = screenForDisplay(display);
+    CGRect area = stageScreen ? windowWorkArea(bounds, stageScreen.frame, stageScreen.visibleFrame)
+                              : CGRectMake(bounds.origin.x, bounds.origin.y + 30., bounds.size.width,
+                                           MAX(1., bounds.size.height - 30.));
+    CGRect axArea = accessibilityArea(area, server, current);
+    CGPoint origin = CGPointMake(axArea.origin.x + 20., axArea.origin.y + 20.);
+    setWindowValue(kAXPositionAttribute, kAXValueCGPointType, &origin);
+}
+
+static bool stageResizeOp(void *context __unused, double width, double height) {
+    CGSize requested = CGSizeMake(width, height);
+    // Recovery and oversized windows must fit the stage itself, even when the
+    // window currently extends farther onto a neighboring display.
+    bool onStage = stageContainsOp(NULL, windowStage.display);
+    if (!windowStage.movePending && !onStage)
+        return fitMirror(requested); // The user moved the window after staging.
+    if (!fitMirrorOn(requested, windowStage.display))
+        return false;
+    if (!stageContainsOp(NULL, windowStage.display)) {
+        windowStage.movePending = true;
+        return false;
+    }
+    return true;
+}
+
+
+static bool stageFixedPositionOp(void *context __unused) {
+    Boolean movable = true;
+    return AXUIElementIsAttributeSettable(mirror.window, kAXPositionAttribute, &movable) ==
+               kAXErrorSuccess &&
+           !movable;
+}
+
+static bool stageResizeCurrentOp(void *context __unused, double width, double height) {
+    return fitMirror(CGSizeMake(width, height));
+}
+
+static bool syncWindowStage(void) {
+    static const WindowStageOps ops = {NULL,          stageAliveOp,  stageAcquireOp, stageReadyOp,
+                                       stageBlockedOp, stageContainsOp, stageMoveOp,  stageResizeOp,
+                                       stageFixedPositionOp, stageResizeCurrentOp};
+    uint32_t before = windowStage.display;
+    bool recovering = windowStage.enabled &&
+                      (windowStage.movePending || !windowStageAlive(windowStage.display));
+    bool done = reconcileWindowStage(&windowStage, &ops);
+    if (!windowStageStarting && windowStage.display != before) {
+        stageCaptureRefresh = true;
+        stageCaptureGeneration++;
+    }
+    if (recovering && done) {
+        if (!windowStageStarting) {
+            stageCaptureRefresh = true;
+            stageCaptureGeneration++;
+        }
+        os_log(OS_LOG_DEFAULT, "frostlight window %{public}u staged on display %{public}u",
+               mirror.selected, windowStage.display);
+        CGRect moved;
+        // Runtime capture geometry is updated by trackGroup through setGeometry.
+        if (windowStageStarting && serverFrame(&moved)) {
+            @synchronized(owner) {
+                shared.bounds = moved;
+            }
+        }
+    }
+    return done;
 }
 
 bool resizeWindow(int w, int h) {
@@ -1024,8 +1159,18 @@ bool resizeWindow(int w, int h) {
         return false;
     if (mirror.window)
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!isolated)
-                fitMirror(CGSizeMake(w / 2., h / 2.));
+            CGSize requested = CGSizeMake(w / 2., h / 2.);
+            if (!windowStage.enabled) {
+                if (!isolated)
+                    fitMirror(requested);
+                return;
+            }
+            requestWindowStageSize(&windowStage, requested.width, requested.height);
+            if (!syncWindowStage() && !windowStage.display && !isolated) {
+                // No stage could be created. Fit the current display, keeping
+                // the request pending so it is restored when a stage returns.
+                fitMirror(requested);
+            }
         });
     return true;
 }
@@ -1405,7 +1550,9 @@ static void trackGroup(CGRect parent) {
     pid_t pid = promptID ? promptPID : owner.processIdentifier;
     if (!isolated && !mode)
         mirrorSize = shared.bounds.size;
-    if (target && target == isolated) {
+    bool refreshDisplay = stageCaptureRefresh;
+    unsigned displayGeneration = stageCaptureGeneration;
+    if (!refreshDisplay && target && target == isolated) {
         CGRect display = mirror.groupDisplay;
         if (CGRectIsEmpty(display) || CGRectContainsRect(display, desiredBounds)) {
             applyIsolated(desiredBounds,
@@ -1415,7 +1562,7 @@ static void trackGroup(CGRect parent) {
             return;
         }
     }
-    if (!target && !isolated && !mode && [ids isEqualToSet:secondary]) {
+    if (!refreshDisplay && !target && !isolated && !mode && [ids isEqualToSet:secondary]) {
         CGRect rect = parent;
         for (NSValue *value in extras.allValues)
             rect = CGRectUnion(rect, value.rectValue);
@@ -1424,7 +1571,7 @@ static void trackGroup(CGRect parent) {
         setGeometry(rect, nil);
         return;
     }
-    if (target && !isolated && mode == 2)
+    if (!refreshDisplay && target && !isolated && mode == 2)
         return;
     mirror.resolving = true;
     [SCShareableContent
@@ -1433,7 +1580,8 @@ static void trackGroup(CGRect parent) {
                                  completionHandler:^(SCShareableContent *content, NSError *error) {
                                      dispatch_async(dispatch_get_main_queue(), ^{
                                          mirror.resolving = false;
-                                         if (owner.terminated || target != wanted)
+                                         if (owner.terminated || target != wanted ||
+                                             displayGeneration != stageCaptureGeneration)
                                              return;
                                          if (target) {
                                              for (SCWindow *w in content.windows) {
@@ -1453,12 +1601,14 @@ static void trackGroup(CGRect parent) {
                                                                    isolatedView(w.frame, mirrorSize,
                                                                                 d.frame),
                                                                    only);
+                                                     stageCaptureRefresh = false;
                                                      return;
                                                  }
                                                  mirror.groupDisplay = CGRectZero;
                                                  applyIsolated(w.frame, w.frame,
                                                                [[SCContentFilter alloc]
                                                                    initWithDesktopIndependentWindow:w]);
+                                                 stageCaptureRefresh = false;
                                                  return;
                                              }
                                              if (promptID)
@@ -1489,7 +1639,8 @@ static void trackGroup(CGRect parent) {
                                              NSMutableSet *missing = [ids mutableCopy];
                                              [missing minusSet:foundIds];
                                              [unshareable unionSet:missing];
-                                             if (!isolated && [foundIds isEqualToSet:secondary])
+                                             if (!refreshDisplay && !isolated &&
+                                                 [foundIds isEqualToSet:secondary])
                                                  return;
                                          }
                                          CGRect rect = base.frame;
@@ -1539,6 +1690,7 @@ static void trackGroup(CGRect parent) {
                                          }
                                          isolated = 0;
                                          setGeometry(rect, filter);
+                                         stageCaptureRefresh = false;
                                          if (mode)
                                              showPrompt(0, CGRectZero, CGRectZero);
                                      });
@@ -1553,6 +1705,15 @@ void trackWindow(void) {
     }
     if (CGRectIsEmpty(rect))
         return;
+    if (windowStage.enabled) {
+        syncWindowStage();
+        if (!serverFrame(&rect)) {
+            frostlightRecord(RECORD_END, NULL, 0);
+            frostlightExit(0);
+        }
+        if (CGRectIsEmpty(rect))
+            return;
+    }
     trackGroup(rect);
     confirmMove();
     SharedState snap;
@@ -1568,46 +1729,43 @@ void trackWindow(void) {
     }
 }
 
-// Stage controllable layer-0 app windows onto a secondary 3840x2560 (1920x1280 @2x)
-// virtual display so they can resize freely at Retina scale without hitting the
-// primary screen's Dock/visibleFrame ceiling or being occluded by desktop windows.
+// Stage every controllable layer-0 app window, whether the user opened its
+// stream directly or it is a companion, onto the shared 3840x2560 (1920x1280 @2x)
+// virtual display. The window can then resize freely at Retina scale without
+// hitting the primary screen's Dock/visibleFrame ceiling.
 static void stageWindowIfEligible(void) {
     if (!mirror.window || mirror.layer != 0 ||
         [attribute(mirror.window, CFSTR("AXFullScreen")) boolValue])
         return;
-    CGRect current, server;
-    if (!windowFrame(&current) || !serverFrame(&server) || CGRectIsEmpty(server))
+    if (!windowStageSupported())
         return;
-    CGDirectDisplayID stageID = createWindowStage(3840, 2560);
-    if (!stageID)
-        return;
-    CGRect stageBounds = CGRectZero;
+    // Keep an eligible stream managed even if the first attempt cannot create
+    // or join a stage; trackWindow retries from the current state.
+    windowStage.enabled = true;
+    windowStage.movePending = true;
+    windowStageStarting = true;
+    windowStage.display = acquireWindowStage();
     for (int i = 0; i < 20; i++) {
-        if (CGDisplayIsOnline(stageID) && CGDisplayIsActive(stageID)) {
-            stageBounds = CGDisplayBounds(stageID);
-            if (!CGRectIsEmpty(stageBounds))
+        if (!windowStage.display)
+            windowStage.display = acquireWindowStage();
+        if (stageReadyOp(NULL, windowStage.display))
+            break;
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
+    }
+    CGDirectDisplayID stageID = windowStage.display;
+    if (stageReadyOp(NULL, stageID)) {
+        // Start each stream at the same place on the stage display.
+        stageMoveOp(NULL, stageID);
+        for (int i = 0; i < 12; i++) {
+            if (stageContainsOp(NULL, stageID)) {
+                syncWindowStage();
                 break;
+            }
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
         }
-        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
     }
-    if (CGRectIsEmpty(stageBounds))
-        return;
-    NSScreen *stageScreen = screenForDisplay(stageID);
-    CGRect area = stageScreen
-                      ? windowWorkArea(stageBounds, stageScreen.frame, stageScreen.visibleFrame)
-                      : CGRectMake(stageBounds.origin.x, stageBounds.origin.y + 30.,
-                                   stageBounds.size.width, MAX(1., stageBounds.size.height - 30.));
-    CGRect axArea = accessibilityArea(area, server, current);
-    CGPoint targetOrigin = CGPointMake(axArea.origin.x + 20., axArea.origin.y + 20.);
-    setWindowValue(kAXPositionAttribute, kAXValueCGPointType, &targetOrigin);
-    for (int i = 0; i < 12; i++) {
-        CGRect moved;
-        if (serverFrame(&moved) && CGRectIntersectsRect(moved, stageBounds)) {
-            shared.bounds = moved;
-            return;
-        }
-        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]];
-    }
+    windowStageStarting = false;
+    // trackWindow keeps trying from the observed display and window state.
 }
 
 void startWindow(SCWindow *target, int rate, bool allowed) {

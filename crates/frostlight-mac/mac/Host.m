@@ -2,6 +2,9 @@
 #import "DisplayPolicy.h"
 #include <stdatomic.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#import "WindowStage.h"
 
 #import <QuartzCore/QuartzCore.h>
 
@@ -143,6 +146,52 @@ CGDirectDisplayID createWindowStage(int pixelW, int pixelH) {
         return kCGNullDirectDisplay;
     }
     return screen;
+}
+
+static bool stageDisplayAlive(CGDirectDisplayID id) {
+    return id && CGDisplayIsOnline(id) &&
+           windowStageIdentity(CGDisplayVendorNumber(id), CGDisplayModelNumber(id),
+                               CGDisplaySerialNumber(id));
+}
+
+bool windowStageAlive(CGDirectDisplayID id) { return stageDisplayAlive(id); }
+
+bool windowStageSupported(void) {
+    return [CGVirtualDisplayDescriptor class] && [CGVirtualDisplay class] &&
+           [CGVirtualDisplayMode class] && [CGVirtualDisplaySettings class];
+}
+
+// Serialize creation across workers by locking an existing directory; no lock
+// file is created. The kernel releases the lock if the worker exits.
+CGDirectDisplayID acquireWindowStage(void) {
+    CGDirectDisplayID ids[32], found = kCGNullDirectDisplay;
+    uint32_t count = 0;
+    int fd = open(NSHomeDirectory().fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    bool locked = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    if (CGGetOnlineDisplayList(32, ids, &count) == kCGErrorSuccess) {
+        for (uint32_t i = 0; i < count; i++) {
+            if (stageDisplayAlive(ids[i])) {
+                found = ids[i];
+                break;
+            }
+        }
+        if (locked) {
+            if (monitor && monitor.displayID != found) {
+                monitor = nil;
+                screen = kCGNullDirectDisplay;
+            }
+            if (!found)
+                found = createWindowStage(3840, 2560);
+        }
+        // If another worker owns creation, reuse its visible display or defer.
+        // Never create a display when enumeration failed: it could disconnect
+        // an existing stage.
+    }
+    if (locked)
+        flock(fd, LOCK_UN);
+    if (fd >= 0)
+        close(fd);
+    return found;
 }
 
 static bool isPrimary(CGDirectDisplayID id) {
